@@ -10,7 +10,7 @@ def _normal(text: str) -> str:
 
 
 _STORE_QUESTION = re.compile(
-    r"(?:(?:hola|buenas)\s*,?\s*)?(?:(?:me\s+)?(?:puedes?\s+)?(?:das?|d[aá]me|envia(?:me|s)?|manda(?:me|s)?|comparte(?:me|s)?)\s+)?"
+    r"(?:(?:hola|buenas)\s*,?\s*)?(?:(?:me\s+)?(?:puedes?\s+)?(?:dar|das?|dame|envia(?:me|s|r)?|manda(?:me|s|r)?|compart(?:e(?:me|s)?|ir))\s+)?"
     r"(?:(?:la\s+)?(?:direccion|ubicacion)(?:\s+(?:de (?:tanaka|la bodega|la sede)|del punto de venta))?|"
     r"donde\s+(?:(?:estan|esta)(?:\s+ubicad[oa]s?)?|quedan?|los encuentro|puedo recoger(?: el pedido)?))(?:\s+por favor)?"
 )

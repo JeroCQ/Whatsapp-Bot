@@ -99,9 +99,12 @@ def order_context(business, sender_id, text, history, now, *, reply_to=None):
     attribution = ("La conversación tiene evidencia de Black Week o la menciona expresamente. " if mentioned or contextual or recent else
                    "Usa el mensaje y el historial para deducir si consulta por esta oferta. No asumas que recibió la plantilla. "
                    "Si la distinción cambia la respuesta y siguen siendo posibles dos interpretaciones, acláralo una vez. ")
+    delivery = ("Para cajas de mochis en Cali, cobra solo las cajas. El cliente paga al repartidor de la plataforma al recibir. "
+                "Indica el estimado de $5.000 a $10.000 COP por separado. "
+                if business == "velvet" else "El domicilio se cotiza por separado. ")
     return (
         f"Información comercial confirmada para la Black Week de este negocio. {attribution}{offer} {validity} "
-        "El domicilio se cotiza por separado y la promoción no es acumulable con otras promociones. "
+        f"{delivery}La promoción no es acumulable con otras promociones. "
         "Respeta el catálogo, la disponibilidad y los controles normales del pedido. "
         "Pedir productos por esta promoción no autoriza mensajes promocionales futuros."
     )
