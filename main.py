@@ -1630,6 +1630,7 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
             if not handoff or handoff.get("status") != "created":
                 ai_turn.response = "Tu solicitud requiere revisión del equipo. La atención humana sigue pendiente; todavía no he podido confirmar que un asesor la haya recibido."
         primary_delivered = not bool(ai_turn.response)
+        is_photo_portfolio = getattr(ai_turn, "photo_portfolio", False)
         delivered_files = []
         file_errors = []
         if ai_turn.send_files_before_response:
@@ -1654,6 +1655,8 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                     save_message_log(sender_phone, "model", f"[Archivo enviado: {file_id}]")
                 elif technical_error:
                     file_errors.append(technical_error)
+                if not delivered and is_photo_portfolio:
+                    break
         if delivered_files:
             save_message_log(sender_phone, "system", f"Archivos enviados: {', '.join(delivered_files)}")
         failed_files = [file_id for file_id in ai_turn.requested_files if file_id not in delivered_files]
@@ -1670,20 +1673,21 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                 f"Archivos afectados: {', '.join(failed_files)}. Un asesor debe enviarlo manualmente."
             )
             pause_bot_for_handoff(sender_phone, reason)
+            customer_notice = (
+                "Perdón, no pude adjuntar el catálogo. Se necesita revisión del equipo para enviártelo manualmente."
+                if human_handoffs_enabled(config) else
+                "No pude adjuntar el archivo en este momento. Puedes pedírmelo de nuevo más adelante."
+            )
+            if is_photo_portfolio and delivered_files:
+                customer_notice = (
+                    "El portafolio en fotos quedó incompleto. El equipo puede ayudarte con las fotos que faltan."
+                    if human_handoffs_enabled(config) else "El portafolio en fotos quedó incompleto."
+                )
             try:
                 (_send_crm_handoff_notice if uses_crm(config) else send_whatsapp_message)(
-                    sender_phone,
-                    ("Perdón, no pude adjuntar el catálogo. Se necesita revisión del equipo para enviártelo manualmente."
-                     if human_handoffs_enabled(config) else
-                     "No pude adjuntar el archivo en este momento. Puedes pedírmelo de nuevo más adelante."),
+                    sender_phone, customer_notice,
                 )
-                save_message_log(
-                    sender_phone,
-                    "model",
-                    ("Perdón, no pude adjuntar el catálogo. Se necesita revisión del equipo para enviártelo manualmente."
-                     if human_handoffs_enabled(config) else
-                     "No pude adjuntar el archivo en este momento. Puedes pedírmelo de nuevo más adelante."),
-                )
+                save_message_log(sender_phone, "model", customer_notice)
             except Exception as exc:
                 print(f"[FILE DELIVERY ERROR] Could not send customer fallback: {sanitize_text(exc, (config.WA_TOKEN,))}")
         new_state = get_or_create_customer_state(sender_phone)

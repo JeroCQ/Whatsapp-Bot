@@ -47,7 +47,7 @@ def get_catalog_assets(*, raise_on_error=False):
     try:
         return (
             supabase.table("catalog_assets")
-            .select("catalog_id,public_name,description,media_type,filename")
+            .select("*")
             .eq("business_id", config.BUSINESS_ID)
             .order("created_at")
             .execute()

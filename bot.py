@@ -16,6 +16,7 @@ from google.genai import types
 from config import config
 from file_catalog import (
     PresavedFile,
+    active_photo_portfolio,
     catalogs_for_customer_request,
     extend_system_instruction,
     is_explicit_file_resend_request,
@@ -34,7 +35,10 @@ from gemini_errors import (
 )
 from gemini_runtime import GeminiOperationTimeout, run_gemini
 from webhook_utils import is_simple_greeting
-from commercial_intents import asks_storefront, b2b_actions, catalog_may_suppress_handoff, human_handoff_reason, tanaka_retail_reply, unregistered_presentation_reason
+from commercial_intents import (
+    asks_storefront, b2b_actions, catalog_may_suppress_handoff, human_handoff_reason,
+    requests_photo_portfolio, tanaka_retail_reply, unregistered_presentation_reason,
+)
 from follow_up_policy import load_business_policy, parse_timestamp
 from human_support import human_handoffs_enabled
 from observability import current_trace, operational_event
@@ -153,6 +157,7 @@ class BotTurn:
     handoff_requested: bool = False
     handoff_reason: str = ""
     catalog_support_only: bool = False
+    photo_portfolio: bool = False
 
 
 FILE_CATALOG = load_file_catalog(config.PRESAVED_FILES_JSON, "PRESAVED_FILES_JSON")
@@ -294,10 +299,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     if business_context is not None:
         business_context.assert_engine(config, phone)
     refresh_managed_catalogs()
-    system_instruction_with_files = extend_system_instruction(SYSTEM_INSTRUCTION, FILE_CATALOG)
     handoffs_enabled = human_handoffs_enabled(config)
-    if not handoffs_enabled:
-        system_instruction_with_files += "\n\n" + _BOT_ONLY_INSTRUCTION
     state_record = get_or_create_customer_state(phone)
     if state_record and not handoffs_enabled:
         state_record = ensure_bot_only_state(phone, state_record)
@@ -352,6 +354,14 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     primary_catalog = policy.primary_catalog_id
     if primary_catalog and primary_catalog not in FILE_CATALOG and "catalogo_pdf" in FILE_CATALOG:
         primary_catalog = "catalogo_pdf"
+    portfolio = active_photo_portfolio(FILE_CATALOG, primary_catalog)
+    available_files = (
+        {file_id: item for file_id, item in FILE_CATALOG.items() if file_id != primary_catalog}
+        if portfolio else FILE_CATALOG
+    )
+    system_instruction_with_files = extend_system_instruction(SYSTEM_INSTRUCTION, FILE_CATALOG, primary_catalog_id=primary_catalog)
+    if not handoffs_enabled:
+        system_instruction_with_files += "\n\n" + _BOT_ONLY_INSTRUCTION
     if ad_topic in {"general", "postres_keto"}:
         topic = "Postres Keto" if ad_topic == "postres_keto" else "sin una categoría identificada"
         system_instruction_with_files += f"\n\nEl mensaje entró por un anuncio de WhatsApp {topic}. Contesta la solicitud actual antes de preguntar y evita asumir otra promoción."
@@ -438,14 +448,19 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if not is_image and policy.storefront and asks_storefront(text):
             return BotTurn(with_hours(f"Estamos en {policy.storefront}. Puedes recoger tu pedido aquí 😊"),
                            [], follow_up_message="")
+        if (portfolio and not is_image and (not qualification_pending or opening_without_context)
+                and requests_photo_portfolio(text)):
+            next_step = purchase_type_question if qualification_pending else "¿Qué producto te interesa?"
+            return BotTurn(with_hours(f"Te comparto el portafolio en fotos. {next_step}"), list(portfolio),
+                           follow_up_message="", photo_portfolio=True)
         if not is_image and config.BUSINESS_ID == "tanaka":
             reply = tanaka_retail_reply(text, SYSTEM_INSTRUCTION, ad_topic)
             if not reply and ad_topic in {"general", "postres_keto"} and is_simple_greeting(text):
                 reply = tanaka_retail_reply("más información", SYSTEM_INSTRUCTION, ad_topic)
             if reply:
-                files = [primary_catalog] if primary_catalog in FILE_CATALOG and not has_successful_file_delivery(phone, primary_catalog) else []
+                files = [primary_catalog] if primary_catalog in available_files and not has_successful_file_delivery(phone, primary_catalog) else []
                 return BotTurn(with_hours(reply), files, follow_up_message="", catalog_support_only=True)
-        if not is_image and (not qualification_pending or opening_without_context) and catalog_may_suppress_handoff(text):
+        if not portfolio and not is_image and (not qualification_pending or opening_without_context) and catalog_may_suppress_handoff(text):
             # A direct request for a configured catalog is deterministic. It
             # must not wait for inference or disappear because a different
             # cycle once sent this file. Combined/human/B2B requests retain the
@@ -559,13 +574,17 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             ai_data["follow_up_message"] = ""
 
         requested_files = list(dict.fromkeys(
-            file_id for file_id in ai_data.get("requested_files", []) if file_id in FILE_CATALOG
+            file_id for file_id in ai_data.get("requested_files", []) if file_id in available_files
         ))
         model_selected_available_file = bool(requested_files)
         resend_requested = is_explicit_file_resend_request(text)
-        deterministic_files = catalogs_for_customer_request(text, FILE_CATALOG, history, primary_catalog_id=primary_catalog)
+        deterministic_files = catalogs_for_customer_request(
+            text, available_files, history, primary_catalog_id=primary_catalog, general_fallback=not bool(portfolio),
+        )
         if deterministic_b2b_reason:
-            requested_files = list(dict.fromkeys([*requested_files, *deterministic_b2b_files]))
+            requested_files = list(dict.fromkeys([
+                *requested_files, *(file_id for file_id in deterministic_b2b_files if file_id in available_files),
+            ]))
         if not requested_files and deterministic_files:
             requested_files = deterministic_files
             print(f"[FILE CATALOG] Deterministic fallback selected={requested_files}")
@@ -587,6 +606,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if not resend_requested:
             requested_files = [file_id for file_id in requested_files
                                if file_id in deterministic_files or not has_successful_file_delivery(phone, file_id)]
+        if portfolio:
+            extra_images = [file_id for file_id in requested_files if available_files[file_id].media_type == "image"][2:]
+            requested_files = [file_id for file_id in requested_files if file_id not in extra_images]
         if not requested_files:
             response_text = without_unsent_file_claims(response_text)
         print(

@@ -211,6 +211,21 @@ def follow_up_preference_patch(text, state):
     return {}
 
 
+def requests_photo_portfolio(text: str) -> bool:
+    """Match a request for the whole portfolio, without picking up product questions."""
+    normalized = _normal(text).strip(" .¿?¡!,")
+    return bool(re.fullmatch(
+        r"(?:(?:hola|buenas)[\s,!]+)?(?:(?:me|nos)\s+)?"
+        r"(?:(?:puedes|podrias|pueden|podrian|por favor)\s+(?:(?:me|nos)\s+)?)?"
+        r"(?:(?:envia(?:rme|rnos|me|nos|r|s)?|manda(?:rme|rnos|me|nos|r|s)?|"
+        r"comparte(?:me|nos|s)?|compartir(?:me|nos)?|pasa(?:rme|rnos|me|nos|r|s)?|"
+        r"quiero|necesito|ver|tienes|tienen|dame)\s+)*"
+        r"(?:(?:el|un|tu|su)\s+)?(?:catalogo|portafolio)(?:\s+(?:general|completo))?"
+        r"(?:\s+en\s+fotos)?(?:\s+por\s+favor)?",
+        normalized,
+    ))
+
+
 def catalog_may_suppress_handoff(text, *, deterministic_handoff_reason=None, model_reason=""):
     """Only a simple catalog request can replace an unnecessary model handoff."""
     if deterministic_handoff_reason or b2b_reason(text):
