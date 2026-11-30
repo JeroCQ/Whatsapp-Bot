@@ -7,7 +7,7 @@ from datetime import timedelta
 from tempfile import SpooledTemporaryFile
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import and_, func, or_, select, text, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError, TimeoutError as PoolTimeoutError
@@ -55,6 +55,13 @@ from crm_service.models import (
     now,
 )
 from crm_service.notifications import endpoint_allowed, endpoint_hash, preference, push_config, notice_content, notification_allowed, receipt_valid
+from crm_service.payment_reviews import (
+    BIGINT_MAX,
+    candidate as payment_candidate,
+    payment_reviews,
+    pending_payment_clause,
+    project_confirmed_review,
+)
 from crm_service.routing import attention_queue_expression, authorize_case, queue_clause
 from crm_service.schemas import (
     Bucket,
@@ -63,6 +70,7 @@ from crm_service.schemas import (
     HistoricalDismissInput,
     HumanMessageInput,
     NoteInput,
+    PaymentReviewInput,
     PreferencesInput,
     PushInput,
     PushReceipt,
@@ -225,6 +233,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def display(
         session: Session, principal: Actor, source: SourceConversation, crm: CRMConversation,
         counts: tuple[int, int] | None = None,
+        payment_review: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         classification = dict(crm.classification)
         if classification.get("bucket") == "human_active":
@@ -258,6 +267,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "read": unread == 0,
             "unread_incoming_count": unread,
             "last_incoming_message_id": latest_incoming,
+            "payment_review": payment_review,
             "chatwoot_url": settings.businesses[source.business_id].deep_link(
                 source.state.get("chatwoot_conversation_id")
             ),
@@ -408,6 +418,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return execute_bot_command(
             business_id, phone_number, "messages", body.model_dump(exclude_none=True), principal
         )
+
+    @app.post("/v1/conversations/{business_id}/{phone_number}/payment-reviews/{source_message_id}")
+    def decide_payment_review(
+        business_id: str, phone_number: str, source_message_id: Annotated[int, Path(ge=1, le=BIGINT_MAX)],
+        body: PaymentReviewInput, principal: Auth,
+    ) -> dict[str, Any]:
+        # Use the same tenant and queue checks as the conversation, with no pool
+        # connection or control lock held while the bot records the decision.
+        with sessions() as session:
+            conversation(session, principal, business_id, phone_number)
+            receipt = session.get(SourceMessage, (business_id, source_message_id))
+            if receipt is None or receipt.phone_number != phone_number or not payment_candidate(receipt):
+                raise HTTPException(404, "payment_review_receipt_not_found")
+        gateway = bot_gateway(principal, business_id)
+        try:
+            result = gateway.payment_review(phone_number, source_message_id, body.decision, principal.profile)
+        except BotGatewayError as error:
+            if error.ambiguous:
+                raise HTTPException(503, "payment_review_outcome_unknown") from None
+            raise HTTPException(error.status_code, error.code) from None
+        finally:
+            gateway.close()
+        try:
+            with sessions.begin() as session:
+                conversation(session, principal, business_id, phone_number)
+                review = project_confirmed_review(session, business_id, phone_number, source_message_id,
+                                                  body.decision, result)
+                audit(session, principal, business_id, phone_number, "crm.payment_review",
+                      {"source_message_id": source_message_id, "status": body.decision})
+        except ValueError:
+            raise HTTPException(502, "payment_review_bot_response_invalid") from None
+        return {"payment_review": review}
 
     def media_gateway(principal: Actor, business_id: str, phone: str) -> BotGateway:
         principal.authorize(business_id)
@@ -643,6 +685,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         assigned_to: str | None = None,
         tag: str | None = None,
         stage: str | None = None,
+        payment_pending: bool = False,
         cursor: str | None = None,
         limit: int = Query(default=50, ge=1, le=200),
     ) -> dict[str, Any]:
@@ -668,6 +711,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     tag,
                     stage,
                     *([attention_queue] if attention_queue is not None else []),
+                    *(["payment_pending"] if payment_pending else []),
                 ],
                 sort_keys=True,
             ).encode()
@@ -685,6 +729,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if attention_queue is not None:
             query = query.where(attention_queue_expression() == attention_queue)
+        if payment_pending:
+            query = query.where(pending_payment_clause())
         if bucket != "all":
             query = query.where(
                 CRMConversation.bucket.in_(["awaiting_human", "human_active"])
@@ -762,12 +808,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ).all()
         # Count visible page watermarks together, not two remote SQL round trips
         # per contact. Keys already passed business/queue authorization above.
-        counts = incoming_counts(session, principal, [
-            (source.business_id, source.phone_number) for source, _, _ in rows[:limit]
-        ])
+        keys = [(source.business_id, source.phone_number) for source, _, _ in rows[:limit]]
+        counts = incoming_counts(session, principal, keys)
+        reviews = payment_reviews(session, keys)
         items = [
             {**display(session, principal, source, crm,
-                       counts.get((source.business_id, source.phone_number), (0, 0))),
+                       counts.get((source.business_id, source.phone_number), (0, 0)),
+                       reviews.get((source.business_id, source.phone_number))),
              "last_activity_at": timestamp(activity_at).isoformat() if activity_at != timestamp(None) else None}
             for source, crm, activity_at in rows[:limit]
         ]
@@ -847,7 +894,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             present = now()
             extras["commercial_history"]["recent_usage"] = usage_metrics(session, business_id, present - timedelta(days=30), present, phone_number)
         return {
-            **display(session, principal, source, crm),
+            **display(session, principal, source, crm,
+                      payment_review=payment_reviews(session, [(business_id, phone_number)]).get((business_id, phone_number))),
             **extras,
             "source_state": source.state,
             "customer": source.customer,

@@ -74,6 +74,10 @@ class HistoricalDismissInput(Input):
     version: int = Field(ge=1)
 
 
+class PaymentReviewInput(Input):
+    decision: Literal["verified", "dismissed"]
+
+
 class TransferInput(ControlInput):
     target_queue: Literal["retail", "wholesale"]
 

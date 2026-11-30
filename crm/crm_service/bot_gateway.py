@@ -128,6 +128,12 @@ class BotGateway:
             self._request("GET", self._conversation_path(phone) + "/control"), phone
         )
 
+    def payment_review(self, phone: str, source_message_id: int, decision: str, actor: str) -> dict[str, Any]:
+        return self._request(
+            "POST", f"{self._conversation_path(phone)}/payment-reviews/{source_message_id}",
+            body={"decision": decision, "actor": actor},
+        )
+
     def media_capabilities(self) -> dict[str, Any]:
         data = self._request(
             "GET", f"/internal/crm/v1/businesses/{quote(self.business.id, safe='')}/media-capabilities"
