@@ -40,6 +40,9 @@ class BusinessPolicy:
     human_handoff_keywords: tuple[str, ...] = ()
     qualify_purchase_type: bool = False
     wholesale_minimum_cop: int | None = None
+    primary_catalog_id: str = ""
+    storefront: str = ""
+    closed_reply_notice: str = ""
 
 
 @dataclass(frozen=True)
@@ -120,7 +123,9 @@ def load_business_policy(business_id: str, environ: Mapping | None = None) -> Bu
     if wholesale_minimum is not None and (type(wholesale_minimum) is not int or wholesale_minimum < 1):
         raise ValueError("wholesale_minimum_cop must be a positive integer")
     return BusinessPolicy(selected_timezone, contact, operating, spacing, self_service,
-                          tuple(word.strip() for word in keywords), qualify_purchase_type, wholesale_minimum)
+                          tuple(word.strip() for word in keywords), qualify_purchase_type, wholesale_minimum,
+                          str(document.get("primary_catalog_id") or ""), str(document.get("storefront") or ""),
+                          str(document.get("closed_reply_notice") or ""))
 
 
 def _local(value: datetime, policy: BusinessPolicy) -> datetime:

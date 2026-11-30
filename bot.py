@@ -34,8 +34,8 @@ from gemini_errors import (
 )
 from gemini_runtime import GeminiOperationTimeout, run_gemini
 from webhook_utils import is_simple_greeting
-from commercial_intents import b2b_actions, catalog_may_suppress_handoff, human_handoff_reason, unregistered_presentation_reason
-from follow_up_policy import load_business_policy
+from commercial_intents import asks_storefront, b2b_actions, catalog_may_suppress_handoff, human_handoff_reason, tanaka_retail_reply, unregistered_presentation_reason
+from follow_up_policy import load_business_policy, parse_timestamp
 from human_support import human_handoffs_enabled
 from observability import current_trace, operational_event
 from database import (
@@ -152,6 +152,7 @@ class BotTurn:
     follow_up_delay_minutes: int = 120
     handoff_requested: bool = False
     handoff_reason: str = ""
+    catalog_support_only: bool = False
 
 
 FILE_CATALOG = load_file_catalog(config.PRESAVED_FILES_JSON, "PRESAVED_FILES_JSON")
@@ -328,6 +329,32 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     current_message_json = serialize_current_message(text)
     colombia_now = datetime.now(ZoneInfo("America/Bogota"))
     colombia_time = colombia_now.strftime("%A %Y-%m-%d, %H:%M")
+    policy = load_business_policy(config.BUSINESS_ID)
+    local = colombia_now.astimezone(policy.timezone)
+    hours = policy.operating_hours
+    notice = policy.closed_reply_notice
+    closed = local.weekday() not in hours.days or not hours.start <= local.time() < hours.end
+    if notice and closed:
+        already_notified = any(
+            row.get("role") == "model" and notice in str(row.get("content") or "")
+            and (sent := parse_timestamp(row.get("created_at"))) is not None
+            and sent.astimezone(policy.timezone).date() == local.date() for row in history
+        )
+        if already_notified:
+            notice = ""
+    else:
+        notice = ""
+
+    def with_hours(reply):
+        return f"{reply.rstrip()}\n\n{notice}" if reply and notice else reply
+
+    ad_topic = current_trace().get("ad_topic")
+    primary_catalog = policy.primary_catalog_id
+    if primary_catalog and primary_catalog not in FILE_CATALOG and "catalogo_pdf" in FILE_CATALOG:
+        primary_catalog = "catalogo_pdf"
+    if ad_topic in {"general", "postres_keto"}:
+        topic = "Postres Keto" if ad_topic == "postres_keto" else "sin una categoría identificada"
+        system_instruction_with_files += f"\n\nEl mensaje entró por un anuncio de WhatsApp {topic}. Contesta la solicitud actual antes de preguntar y evita asumir otra promoción."
     from black_week import order_context
     promotion = order_context(config.BUSINESS_ID, getattr(config, "WA_PHONE_NUMBER_ID", ""), text, history, colombia_now,
                               reply_to=current_trace().get("reply_to_message_id"))
@@ -377,7 +404,6 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     failure_stage = "processing"
     try:
         started_at = time.perf_counter()
-        policy = load_business_policy(config.BUSINESS_ID)
         wholesale_minimum = policy.wholesale_minimum_cop if policy.qualify_purchase_type else None
         minimum_label = f"${wholesale_minimum:,}".replace(",", ".") if wholesale_minimum else None
         purchase_type_question = (
@@ -409,19 +435,29 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             )
         if opening_without_context and not is_image and is_simple_greeting(text):
             return BotTurn(f"¡Hola! 😊 {purchase_type_question}", [])
+        if not is_image and policy.storefront and asks_storefront(text):
+            return BotTurn(with_hours(f"Estamos en {policy.storefront}. Puedes recoger tu pedido aquí 😊"),
+                           [], follow_up_message="")
+        if not is_image and config.BUSINESS_ID == "tanaka":
+            reply = tanaka_retail_reply(text, SYSTEM_INSTRUCTION, ad_topic)
+            if not reply and ad_topic in {"general", "postres_keto"} and is_simple_greeting(text):
+                reply = tanaka_retail_reply("más información", SYSTEM_INSTRUCTION, ad_topic)
+            if reply:
+                files = [primary_catalog] if primary_catalog in FILE_CATALOG and not has_successful_file_delivery(phone, primary_catalog) else []
+                return BotTurn(with_hours(reply), files, follow_up_message="", catalog_support_only=True)
         if not is_image and (not qualification_pending or opening_without_context) and catalog_may_suppress_handoff(text):
             # A direct request for a configured catalog is deterministic. It
             # must not wait for inference or disappear because a different
             # cycle once sent this file. Combined/human/B2B requests retain the
             # existing model and escalation path.
-            requested_files = catalogs_for_customer_request(text, FILE_CATALOG, history)
+            requested_files = catalogs_for_customer_request(text, FILE_CATALOG, history, primary_catalog_id=primary_catalog)
             if requested_files:
                 operational_event("CATALOG_REQUEST_RESOLVED", phone=phone, stage="DIRECT_RESPONSE",
                                   reason="explicit_catalog_request", result="files_selected")
                 return BotTurn(
-                    purchase_type_question if qualification_pending else "¿Qué producto te interesa o qué te gustaría pedir?",
+                    with_hours(purchase_type_question if qualification_pending else "¿Qué producto te interesa o qué te gustaría pedir?"),
                     requested_files,
-                    send_files_before_response=True,
+                    send_files_before_response=not bool(primary_catalog),
                 )
         failure_stage = "provider"
         response = _call_gemini(
@@ -527,7 +563,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         ))
         model_selected_available_file = bool(requested_files)
         resend_requested = is_explicit_file_resend_request(text)
-        deterministic_files = catalogs_for_customer_request(text, FILE_CATALOG, history)
+        deterministic_files = catalogs_for_customer_request(text, FILE_CATALOG, history, primary_catalog_id=primary_catalog)
         if deterministic_b2b_reason:
             requested_files = list(dict.fromkeys([*requested_files, *deterministic_b2b_files]))
         if not requested_files and deterministic_files:
@@ -572,7 +608,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if trigger_handoff:
             follow_up_message = ""
         return BotTurn(
-            response_text,
+            with_hours(response_text),
             requested_files,
             bool(ai_data.get("send_files_before_response", False)) or bool(requested_files and promises_file(response_text)),
             follow_up_message,

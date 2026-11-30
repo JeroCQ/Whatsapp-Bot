@@ -68,7 +68,7 @@ from queue_client import (
     claim_internal_alert,
     follow_ups_enabled,
 )
-from commercial_intents import FollowUpPlan, follow_up_plan, follow_up_suppression_reason, follow_up_preference_patch, human_control_active, customer_closes_without_pending_request, is_terminal_customer_message, normalize_follow_up_message
+from commercial_intents import FollowUpPlan, ad_topic, follow_up_plan, follow_up_suppression_reason, follow_up_preference_patch, human_control_active, customer_closes_without_pending_request, is_terminal_customer_message, normalize_follow_up_message
 from follow_up_policy import parse_timestamp, load_business_policy, resolve_follow_up_schedule, customer_agreed_not_before, next_eligible_contact_at, message_announces_opening
 from observability import operational_event, message_trace, current_trace, record_provider_message_id, update_trace
 from webhook_utils import (
@@ -1371,7 +1371,7 @@ def _send_crm_handoff_notice(phone: str, text: str) -> bool:
     return True
 
 
-def process_whatsapp_message(sender_phone: str, sender_name: str, message_body: str, is_image: bool = False, media_id: str = None, is_audio: bool = False, audio_media_id: str = None, media_type: str = None, mime_type: str = None, filename: str = None, event_id: str = None, customer_message_received_at=None, crm_control_version=None, business_context=None, reply_to_message_id=None):
+def process_whatsapp_message(sender_phone: str, sender_name: str, message_body: str, is_image: bool = False, media_id: str = None, is_audio: bool = False, audio_media_id: str = None, media_type: str = None, mime_type: str = None, filename: str = None, event_id: str = None, customer_message_received_at=None, crm_control_version=None, business_context=None, reply_to_message_id=None, ad_context=None):
     """Procesador que enruta entre el Bot y Chatwoot basado en el estado."""
     started_at = time.perf_counter()
     received = parse_timestamp(customer_message_received_at)
@@ -1379,7 +1379,7 @@ def process_whatsapp_message(sender_phone: str, sender_name: str, message_body: 
     with message_trace(source="bot_response", source_event_id=event_id or "",
           inbound_message_ids=[event_id] if event_id else [], received_at=received.isoformat() if received else "",
           meta_window_expires_at=expiry, job_id=_current_job_id(), provider_message_id="",
-          reply_to_message_id=reply_to_message_id):
+          reply_to_message_id=reply_to_message_id, ad_topic=ad_context):
         try:
             with phone_lock(sender_phone), processing_scope(business_context):
                 try:
@@ -1458,10 +1458,10 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
             operational_event("CRM_MEDIA_ARCHIVE_FAILED", phone=sender_phone, stage="INBOUND",
                               reason="private_media_unavailable", result="original_pending")
     with message_trace(input_type=effective_media_type or "text"):
-        if attachment:
-            save_message_log(sender_phone, "user", incoming_text, metadata={"attachments": [attachment]})
-        else:
-            save_message_log(sender_phone, "user", incoming_text)
+        metadata = {"attachments": [attachment]} if attachment else {}
+        if current_trace().get("ad_topic") in {"general", "postres_keto"}:
+            metadata["ad_topic"] = current_trace()["ad_topic"]
+        save_message_log(sender_phone, "user", incoming_text, metadata=metadata)
 
     preferences = follow_up_preference_patch(message_body or "", state_record)
     agreed_date = customer_agreed_not_before(message_body or "", customer_message_received_at,
@@ -1664,6 +1664,7 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                 "system",
                 f"ERROR enviando archivos: {', '.join(failed_files)}. Detalle técnico: {technical_summary}",
             )
+        if failed_files and not getattr(ai_turn, "catalog_support_only", False):
             reason = (
                 "No se pudo entregar el catálogo solicitado. "
                 f"Archivos afectados: {', '.join(failed_files)}. Un asesor debe enviarlo manualmente."
@@ -2043,6 +2044,7 @@ def process_claimed_whatsapp_event(
     customer_message_received_at=None,
     crm_control_version=None,
     reply_to_message_id=None,
+    ad_context=None,
 ):
     """Claim a Meta event off the request path, then perform the expensive work."""
     sender_phone = args[0] if args else None
@@ -2068,6 +2070,8 @@ def process_claimed_whatsapp_event(
         received_kwargs["crm_control_version"] = crm_control_version if crm_control_version is not None else -1
         if reply_to_message_id:
             received_kwargs["reply_to_message_id"] = reply_to_message_id
+        if ad_context in {"general", "postres_keto"}:
+            received_kwargs["ad_context"] = ad_context
     process_whatsapp_message(*args, event_id=event_id, business_context=business_context, **received_kwargs)
 
 
@@ -2170,6 +2174,8 @@ async def receive_webhook(request: Request, background_tasks: BackgroundTasks):
                         order_reply = None
                         if uses_crm(config):
                             get_or_create_customer_state(sender_phone, sender_name or "Cliente")
+                            if config.BUSINESS_ID == "tanaka" and (topic := ad_topic(message.get("referral"))):
+                                control_kwargs["ad_context"] = topic
                             if received_at and isinstance(event_id, str) and 0 < len(event_id) <= 300:
                                 from black_week import ORDER_MESSAGE, VERSION as BLACK_WEEK_VERSION, message_reference, template_reply
                                 from database import promotion_question_available, promotion_question_exists, store_campaign_exposure, store_promotion_answer
