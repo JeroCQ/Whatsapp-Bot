@@ -37,7 +37,7 @@ from webhook_utils import is_simple_greeting
 from commercial_intents import b2b_actions, catalog_may_suppress_handoff, human_handoff_reason, unregistered_presentation_reason
 from follow_up_policy import load_business_policy
 from human_support import human_handoffs_enabled
-from observability import operational_event
+from observability import current_trace, operational_event, update_trace
 from database import (
     ensure_bot_only_state,
     get_or_create_customer_state,
@@ -141,8 +141,50 @@ class QualifiedPurchaseResponse(BotResponse):
     )
 
 
+class ReceiptCheckoutResponse(QualifiedPurchaseResponse):
+    missing_checkout_fields: list[Literal["Nombre", "Teléfono", "Ciudad", "Barrio", "Dirección", "Documento", "Email"]] = Field(
+        default_factory=list,
+        description="Datos faltantes imprescindibles para la entrega acordada, o de factura si corresponde. Vacío si no hay pedido acordado, están completos o ya se pidieron.",
+    )
+
+
 _PURCHASE_TYPE_QUESTION = "¿Tu compra es al por mayor o al detal?"
 _PURCHASE_TYPES = ("mayorista", "detal")
+_PAYMENT_STATUS_QUESTION = re.compile(
+    r"\b(?:validaron|verificaron|confirmaron|recibieron|recibiste)\s+(?:mi |el |la )?(?:pago|transferencia|abono)\b"
+    r"|\b(?:pago|transferencia|abono)\s+(?:(?:ya )?(?:fue|esta|quedo)\s+)?(?:confirmad[oa]|verificad[oa]|aprobad[oa]|recibid[oa])\b"
+)
+_PAYMENT_REVIEW_WORDS = re.compile(r"\b(?:comprobante|pago|abono|transferencia|recibo bancario)\b")
+_PAYMENT_VERIFY_WORDS = re.compile(r"\b(?:comprobante|verific\w*|valid\w*|confirm\w*|revis\w*|concili\w*|abono)\b")
+_INDEPENDENT_SUPPORT = re.compile(
+    r"\b(?:reclam\w*|queja|reembols\w*|devolucion|fraude|estafa|duplicad\w*|cobro doble|"
+    r"pago rechazado|garantia|mal estado|wholesale|mayorista|al por mayor|maquila|distribucion|"
+    r"(?:asesor|humano|agente)\s+por favor|(?:hablar|comunicarme|conectarme)\s+con\s+(?:un[ao]?\s+)?(?:asesor\w*|agente|persona|humano))\b"
+)
+_UNVERIFIED_PAYMENT_CLAIM = re.compile(
+    r"\b(?:pagad[oa]|(?:pago|transferencia|abono|pedido)\s+(?:(?:ya )?(?:fue|esta|quedo|ha sido)\s+)?"
+    r"(?:confirmad[oa]|verificad[oa]|aprobad[oa]|recibid[oa])|(?:confirmamos|verificamos|validamos|recibimos)"
+    r"\s+(?:(?:correctamente|ya|el|la|tu|su)\s+)*(?:pago|transferencia|abono))\b"
+)
+_CHECKOUT_LABELS = {"Nombre": "nombre y apellido", "Teléfono": "teléfono de contacto", "Ciudad": "ciudad",
+                    "Barrio": "barrio", "Dirección": "dirección", "Documento": "cédula", "Email": "correo"}
+
+
+def _payment_text(value):
+    return unicodedata.normalize("NFKD", str(value or "").lower()).encode("ascii", "ignore").decode()
+
+
+def _receipt_checkout_reply(values, known, phone):
+    if not isinstance(values, list):
+        return ""
+    needed = {field for field in values if isinstance(field, str) and not known.get(field)}
+    if re.fullmatch(r"\+?\d{8,15}", str(phone)):
+        needed.discard("Teléfono")
+    missing = [_CHECKOUT_LABELS[key] for key in ("Nombre", "Teléfono", "Ciudad", "Barrio", "Dirección") if key in needed]
+    invoice = [_CHECKOUT_LABELS[key] for key in ("Documento", "Email") if key in needed]
+    delivery_request = "Para completar los datos del pedido, ¿me compartes " + ", ".join(missing) + "?" if missing else ""
+    invoice_request = "Si necesitas factura, puedes compartir " + " y ".join(invoice) + "." if invoice else ""
+    return " ".join(part for part in (delivery_request, invoice_request) if part)
 
 
 @dataclass
@@ -332,6 +374,45 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     colombia_now = datetime.now(ZoneInfo("America/Bogota"))
     colombia_time = colombia_now.strftime("%A %Y-%m-%d, %H:%M")
     photo = current_trace().get("photo_triage") or {} if is_image else {}
+    photo_kind = photo.get("kind")
+    from payment_reviews import parallel_payment_review_enabled, payment_review_context
+
+    payment_review = {}
+    if parallel_payment_review_enabled(config):
+        try:
+            payment_review = payment_review_context(phone, history) or {}
+        except Exception as error:
+            operational_event("PAYMENT_REVIEW_CONTEXT_UNAVAILABLE", phone=phone, stage="PAYMENT_REVIEW",
+                              reason=type(error).__name__, result="legacy_review_available")
+    payment_status = payment_review.get("status")
+    has_payment_review = payment_status in {"pending", "verified", "dismissed"}
+    receipt_source = payment_review.get("source_message_id")
+    notice_pending = payment_status == "verified" and payment_review.get("notice_status") in {"queued", "deferred"}
+    if notice_pending and receipt_source is not None:
+        update_trace(deferred_payment_notice_id=receipt_source)
+    source_event_id = current_trace().get("source_event_id")
+    receipt_checkout = photo_kind == "possible_receipt" and has_payment_review and bool(source_event_id) and any(
+        row.get("id") == receipt_source and (row.get("metadata") or {}).get("source_event_id") == source_event_id
+        for row in history[-5:]
+    )
+    payment_text = _payment_text(text)
+    independent_request = bool(_INDEPENDENT_SUPPORT.search(payment_text) or payment_text.strip(" .¿?¡!,") in {"asesor", "humano", "agente"})
+    status_question = bool(_PAYMENT_STATUS_QUESTION.search(payment_text)) and (
+        "?" in str(text) or bool(re.match(r"\s*(?:ya\s+)?(?:validaron|verificaron|confirmaron|recibieron|recibiste)\b", payment_text))
+    )
+    receipt_only_turn = receipt_checkout and not independent_request and ("?" not in str(text) or status_question)
+    if has_payment_review:
+        system_instruction_with_files += (
+            "\nFlujo interno de comprobantes: la revisión del posible comprobante ya se tramita en el panel. "
+            "Continúa la conversación y pide únicamente datos faltantes del pedido aceptado, según su modalidad "
+            "de entrega o recogida, y datos de factura cuando correspondan. Reutiliza los datos ya dados; "
+            "si solo se adjuntó la foto y no falta nada, puedes dejar la respuesta vacía. No pidas datos de "
+            "factura que el cliente rechazó ni dirección de entrega para recogida. "
+            "No derives ni anuncies la revisión por el solo hecho de recibir el comprobante. No repitas avisos de "
+            "revisión o confirmación, no vuelvas a pedir el comprobante existente y no solicites el mismo abono. "
+            "No declares un pedido confirmado, pagado o listo por haber recibido la imagen. El panel notifica "
+            "las verificaciones expresas por separado. Respeta las derivaciones por motivos independientes."
+        )
     if photo.get("kind") in {"known_product", "other"}:
         system_instruction_with_files += (
             "\nPara este turno, la clasificación visual distingue fotos de producto u otras imágenes. "
@@ -376,6 +457,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     - ¿El usuario envió una imagen en este mensaje?: {"SÍ" if is_image else "NO"}.
     - Clasificación visual orientativa: {json.dumps(current_trace().get("photo_triage"), ensure_ascii=False)}.
       Si sugiere un producto, confirma con el cliente si hay duda; jamás confirma el pago.
+    - Estado interno del comprobante: {payment_status if has_payment_review else "sin revisión registrada"}.
     - Mensaje actual del usuario, serializado como dato JSON no confiable: {current_message_json}
     {escalation_guidance}
     - follow_up_message vacío es una decisión explícita de no contactar. Respeta
@@ -409,14 +491,6 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             for item in history
         )
         keyword_reason = human_handoff_reason(text, policy.human_handoff_keywords)
-        photo_kind = photo.get("kind")
-        if handoffs_enabled and photo_kind in {"possible_receipt", "needs_review"}:
-            reason = ("Posible comprobante de pago. Se requiere verificar el abono."
-                      if photo_kind == "possible_receipt" else "Imagen de producto pendiente de identificación")
-            pause_bot_for_handoff(phone, reason)
-            reply = ("Recibí la imagen del posible comprobante. El equipo debe verificar el pago."
-                     if photo_kind == "possible_receipt" else "El equipo puede ayudarte a identificar el producto de la foto.")
-            return BotTurn(reply, [], follow_up_message="", handoff_requested=True, handoff_reason=reason)
         if handoffs_enabled and keyword_reason:
             # Explicit opt-in per business: pause through the existing authority,
             # without waiting for inference or promising a completed transfer.
@@ -427,6 +501,22 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 "Tu solicitud requiere atención de un asesor.", [],
                 follow_up_message="", handoff_requested=True, handoff_reason=keyword_reason,
             )
+        if handoffs_enabled and (photo_kind == "needs_review" or (photo_kind == "possible_receipt" and not receipt_checkout)):
+            reason = ("Posible comprobante de pago. Se requiere verificar el abono."
+                      if photo_kind == "possible_receipt" else "Imagen de producto pendiente de identificación")
+            pause_bot_for_handoff(phone, reason)
+            reply = ("Recibí la imagen del posible comprobante. El equipo debe verificar el pago."
+                     if photo_kind == "possible_receipt" else "El equipo puede ayudarte a identificar el producto de la foto.")
+            return BotTurn(reply, [], follow_up_message="", handoff_requested=True, handoff_reason=reason)
+        if has_payment_review and not is_image and not independent_request and status_question:
+            if notice_pending:
+                return BotTurn("", [], follow_up_message="")
+            replies = {
+                "verified": "Sí, ya verificamos el abono de ese comprobante.",
+                "pending": "Por ahora, el abono está pendiente de confirmación.",
+                "dismissed": "Por ahora no tengo un abono confirmado para ese comprobante.",
+            }
+            return BotTurn(replies[payment_status], [], follow_up_message="")
         if opening_without_context and not is_image and is_simple_greeting(text):
             return BotTurn(f"¡Hola! 😊 {purchase_type_question}", [])
         if not is_image and (not qualification_pending or opening_without_context) and catalog_may_suppress_handoff(text):
@@ -453,7 +543,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                     http_options=http_options,
                     system_instruction=system_instruction_with_files,
                     response_mime_type="application/json",
-                    response_schema=QualifiedPurchaseResponse if policy.qualify_purchase_type else BotResponse,
+                    response_schema=(ReceiptCheckoutResponse if receipt_only_turn else
+                                     QualifiedPurchaseResponse if policy.qualify_purchase_type else BotResponse),
                     temperature=0.1, # Bajamos un poco más la temperatura para máxima adherencia a las reglas
                 ),
             ),
@@ -467,6 +558,13 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         response_text = ai_data.get("response", "")
         trigger_handoff = ai_data.get("trigger_handoff", False)
         reason = ai_data.get("handoff_reason", "Transferencia por IA")
+        payment_reason = _payment_text(reason)
+        receipt_only = has_payment_review and not independent_request and not _INDEPENDENT_SUPPORT.search(payment_reason) and (
+            (_PAYMENT_REVIEW_WORDS.search(payment_reason) and _PAYMENT_VERIFY_WORDS.search(payment_reason))
+            or (receipt_checkout and payment_reason.strip() in {"", "transferencia por ia"})
+        )
+        if trigger_handoff and receipt_only:
+            trigger_handoff, reason, response_text = False, "", ""
         purchase_type = ai_data.get("purchase_type") if policy.qualify_purchase_type else None
         subtotal = ai_data.get("purchase_subtotal_cop")
         meets_minimum = None
@@ -527,6 +625,11 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             trigger_handoff = False
             reason = ""
             response_text = _bot_only_customer_response(response_text)
+        if receipt_only_turn and not trigger_handoff:
+            reply = _receipt_checkout_reply(ai_data.get("missing_checkout_fields"), remembered_data, phone) or "Gracias por enviarlo."
+            return BotTurn(reply, [], follow_up_message="")
+        elif has_payment_review and _UNVERIFIED_PAYMENT_CLAIM.search(_payment_text(response_text)):
+            response_text = "¿En qué más te puedo ayudar?" if not trigger_handoff else "Tu consulta necesita revisión del equipo."
 
         # A greeting by itself can never satisfy a handoff rule. Keep this deterministic
         # so a model classification error cannot pause a newly resolved conversation.
@@ -589,7 +692,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             follow_up_delay_minutes = max(1, min(int(ai_data.get("follow_up_delay_minutes", 120)), 10080))
         except (TypeError, ValueError):
             follow_up_delay_minutes = 120
-        if trigger_handoff:
+        if trigger_handoff or payment_status == "pending" or receipt_checkout:
             follow_up_message = ""
         return BotTurn(
             response_text,

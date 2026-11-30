@@ -1462,9 +1462,12 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
         metadata = {"attachments": [attachment]} if attachment else {}
         if is_image:
             from photo_triage import classify_photo
+            from payment_reviews import parallel_payment_review_enabled
             photo = classify_photo(supabase, archive, sender_phone, current_trace().get("source_event_id"),
                                    attachment, message_body)
             metadata["photo_triage"] = photo
+            if photo.get("kind") == "possible_receipt" and parallel_payment_review_enabled(config):
+                metadata["payment_review_required"] = True
         else:
             photo = None
         save_message_log(sender_phone, "user", incoming_text, metadata=metadata)
@@ -1619,6 +1622,12 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
     print("[DEBUG] 5. Procesando lógica del bot...")
     ai_turn = process_message_logic(sender_phone, message_body, is_image, False, business_context=current_context())
     print("[DEBUG] 6. Respuesta IA generada")
+
+    notice_id = current_trace().get("deferred_payment_notice_id")
+    inbound_event = current_trace().get("source_event_id")
+    if type(notice_id) is int and inbound_event:
+        from payment_reviews import queue_notice
+        queue_notice(config.BUSINESS_ID, sender_phone, notice_id, inbound_event)
 
     if ai_turn:
         if uses_crm(config):

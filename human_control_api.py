@@ -8,7 +8,7 @@ import json
 import logging
 import tempfile
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -53,6 +53,12 @@ class CloseCommand(ControlCommand):
 class TransferCommand(ControlCommand):
     target_actor: str = Field(min_length=1, max_length=200)
     reason: str = Field(default="Operator transfer", min_length=1, max_length=255)
+
+
+class PaymentReviewCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    actor: str = Field(min_length=1, max_length=200)
+    decision: Literal["verified", "dismissed"]
 
 
 def create_router(
@@ -273,6 +279,9 @@ def create_router(
             {"reason": body.reason},
         )
         invalidate_followup(phone)
+        if value.get("status") == "confirmed":
+            from payment_reviews import resume_notice
+            resume_notice(config, phone, body.command_id)
         return mutation_response(value)
 
     @router.post(base + "/transfer")
@@ -280,6 +289,22 @@ def create_router(
         authorize(request, business_id)
         return mutation_response(call(store_factory(), "apply_control", phone, "transfer", body.command_id,
                                       body.actor, body.expected_version, {"target_actor": body.target_actor}))
+
+    @router.post(base + "/payment-reviews/{source_message_id}")
+    def payment_review(business_id: str, phone: str, source_message_id: int,
+                       body: PaymentReviewCommand, request: Request) -> dict[str, Any]:
+        authorize(request, business_id)
+        if source_message_id < 1 or not valid_whatsapp_sender(phone):
+            raise HTTPException(422, "invalid_payment_review_scope")
+        from database import supabase
+        from payment_reviews import PaymentReviewError, mark_review
+        try:
+            with phone_lock(phone):
+                return mark_review(supabase, business_id, phone, source_message_id, body.decision, body.actor)
+        except PaymentReviewError as error:
+            raise HTTPException(error.status_code, str(error)) from None
+        except Exception:
+            raise HTTPException(503, "payment_review_state_unavailable") from None
 
     @router.post(base + "/messages")
     def message(
