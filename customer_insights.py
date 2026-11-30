@@ -36,8 +36,10 @@ def recorded_order_count(storage, customer, cutoff):
     if not customer.get("id"):
         return None
     try:
-        result = storage.table("orders").select("id", count="exact", head=True).eq(
-            "customer_id", customer["id"]).eq("status", "CONFIRMED").lte("created_at", cutoff).execute()
+        # A GET with one row preserves PostgREST's structured error on deployments
+        # without a scoped legacy orders table. HEAD strips the error body.
+        result = storage.table("orders").select("id", count="exact").eq(
+            "customer_id", customer["id"]).eq("status", "CONFIRMED").lte("created_at", cutoff).limit(1).execute()
         if result.count == 0:
             # An unused legacy orders table is not an inventory of purchases.
             seeded = storage.table("orders").select("id").eq("status", "CONFIRMED").lte(
