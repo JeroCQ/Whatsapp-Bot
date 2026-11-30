@@ -133,6 +133,11 @@ class CommandCoordinator:
                     raise BotGatewayError("ai_return_not_confirmed", 502)
                 self._release_projection(session, row, "return", control["version"])
                 if self.analyze_return:
+                    from crm_service.customer_analysis import HUMAN_PREFIX
+                    session.execute(update(CustomerAnalysis).where(
+                        CustomerAnalysis.business_id == row.business_id, CustomerAnalysis.phone_number == row.phone_number,
+                        CustomerAnalysis.command_id.startswith(HUMAN_PREFIX), CustomerAnalysis.status == "pending",
+                    ).values(status="failed", result={"reason": "superseded_by_return"}))
                     session.add(CustomerAnalysis(business_id=row.business_id, command_id=row.command_id,
                                                  phone_number=row.phone_number, released_at=now()))
             row.status, row.response, row.http_status = str(result["status"]), result, http_status

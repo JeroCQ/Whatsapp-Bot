@@ -287,31 +287,72 @@ def usage_metrics(session, business, start, end, phone=None):
                ModelUsageAttempt.observed_at < end]
     if phone:
         filters.append(UsageTurn.conversation_id == phone)
-    attempts = session.execute(select(ModelUsageAttempt.model_version, ModelUsageAttempt.observed_at,
-                                      ModelUsageAttempt.input_tokens, ModelUsageAttempt.output_tokens,
-                                      ModelUsageAttempt.cached_input_tokens, ModelUsageAttempt.thought_tokens)
+    attempts = session.scalars(select(ModelUsageAttempt)
         .join(UsageTurn, and_(UsageTurn.business_id == ModelUsageAttempt.business_id,
                               UsageTurn.turn_id == ModelUsageAttempt.turn_id))
-        .where(*filters).limit(20001)).all()
-    try:
-        configured = json.loads(os.environ.get("CRM_COMMERCIAL_MODEL_RATES", "{}"))
-        rates = {model: sorted(((date.fromisoformat(entry["from"]),
-                  tuple(Decimal(str(entry[k])) for k in ("input", "cached_input", "output"))) for entry in entries),
-                  reverse=True) for model, entries in configured.items()}
-    except (AttributeError, KeyError, TypeError, ValueError, InvalidOperation):
-        rates = {}
+        .where(*filters).order_by(ModelUsageAttempt.observed_at.desc(), ModelUsageAttempt.attempt_id).limit(20001)).all()
+    rates = model_rates()
     total = Decimal(0)
     priced = with_tokens = 0
-    for version, at, input_tokens, output_tokens, cached, thoughts in attempts[:20000]:
-        if input_tokens is None or output_tokens is None:
-            continue
-        with_tokens += 1
-        rate = next((entry for active_on, entry in rates.get(version, ()) if active_on <= at.date()), None)
-        if rate and cached is not None and thoughts is not None and 0 <= cached <= input_tokens and all(
-            value.is_finite() and value >= 0 for value in rate
-        ):
-            total += ((input_tokens - cached) * rate[0] + cached * rate[1] + (output_tokens + thoughts) * rate[2]) / 1_000_000
+    breakdown = {}
+    for row in attempts[:20000]:
+        key = (row.purpose, row.model_name, row.model_version)
+        group = breakdown.setdefault(key, {"business_id": business, "operation": row.purpose,
+            "model": row.model_name, "model_version": row.model_version, "attempts": 0,
+            "attempts_with_tokens": 0, "priced_attempts": 0, "input_tokens": 0, "output_tokens": 0,
+            "estimated_gemini_usd": None})
+        group["attempts"] += 1
+        group["input_tokens"] += row.input_tokens or 0
+        group["output_tokens"] += row.output_tokens or 0
+        if row.input_tokens is not None and row.output_tokens is not None:
+            group["attempts_with_tokens"] += 1
+            with_tokens += 1
+        cost = estimate_attempt(row, rates)
+        if cost is not None:
             priced += 1
+            group["priced_attempts"] += 1
+            group["estimated_gemini_usd"] = (group["estimated_gemini_usd"] or Decimal(0)) + cost
+            total += cost
+    for group in breakdown.values():
+        if group["estimated_gemini_usd"] is not None:
+            group["estimated_gemini_usd"] = float(group["estimated_gemini_usd"])
     return {"attempts": min(len(attempts), 20000), "attempts_with_tokens": with_tokens, "priced_attempts": priced,
             "partial_window": len(attempts) > 20000, "estimated_gemini_usd": float(total) if priced else None,
-            "meta_charges": None}
+            "meta_charges": None, "breakdown": sorted(breakdown.values(), key=lambda group: -group["attempts"])}
+
+
+def model_rates():
+    # Paid Gemini API standard rates verified 2026-11-30. Earlier pricing and
+    # unrecognized provider versions require a configured rate.
+    current = date(2026, 11, 30)
+    january = date(2027, 1, 1)
+    flash = [(january, (Decimal("1.50"), Decimal("0.15"), Decimal("7.50"))),
+             (current, (Decimal("0.75"), Decimal("0.075"), Decimal("3.75")))]
+    rates = {"gemini-3.6-flash": flash, "gemini-3.8-flash": flash,
+             "gemini-3.1-flash-lite": [(current, (Decimal("0.25"), Decimal("0.025"), Decimal("1.50")))],
+             "gemini-3.5-flash-lite": [(current, (Decimal("0.30"), Decimal("0.03"), Decimal("2.50")))]}
+    try:
+        configured = json.loads(os.environ.get("CRM_COMMERCIAL_MODEL_RATES", "{}"))
+        rates.update({model: sorted(((date.fromisoformat(entry["from"]),
+                  tuple(Decimal(str(entry[k])) for k in ("input", "cached_input", "output"))) for entry in entries),
+                  reverse=True) for model, entries in configured.items()})
+    except (AttributeError, KeyError, TypeError, ValueError, InvalidOperation):
+        pass
+    return rates
+
+
+def estimate_attempt(row, rates):
+    model = row.model_version or row.model_name
+    if row.input_tokens is None or row.output_tokens is None or (
+        model == "gemini-3.1-flash-lite" and row.purpose == "audio_transcription"
+    ):
+        return None
+    cached = row.cached_input_tokens or 0
+    thoughts = row.thought_tokens
+    if thoughts is None and row.total_tokens is not None:
+        thoughts = row.total_tokens - row.input_tokens - row.output_tokens
+    rate = next((entry for at, entry in rates.get(model, ()) if at <= row.observed_at.date()), None)
+    if (not rate or thoughts is None or thoughts < 0 or not 0 <= cached <= row.input_tokens
+            or not all(value.is_finite() and value >= 0 for value in rate)):
+        return None
+    return ((row.input_tokens - cached) * rate[0] + cached * rate[1] + (row.output_tokens + thoughts) * rate[2]) / 1_000_000

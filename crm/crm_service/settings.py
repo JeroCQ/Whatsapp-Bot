@@ -244,7 +244,8 @@ class Settings:
             notifications_enabled=flag("NOTIFICATIONS_ENABLED"),
             usage_collection_enabled=flag("CRM_USAGE_COLLECTION_ENABLED"),
             customer_insights_businesses=tuple(
-                name.strip() for name in os.environ.get("CRM_CUSTOMER_INSIGHTS_BUSINESSES", "").split(",")
+                name.strip() for name in os.environ.get("CRM_CUSTOMER_INSIGHTS_BUSINESSES",
+                                                        ",".join(businesses) if runtime else "").split(",")
                 if name.strip() in businesses
             ),
             promotion_consent_businesses=tuple(

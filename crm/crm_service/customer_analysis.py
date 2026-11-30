@@ -10,6 +10,24 @@ from crm_service.source import SourceFailure
 
 MAX_ATTEMPTS = 2
 LEASE = timedelta(minutes=10)
+HUMAN_DELAY = timedelta(seconds=50)
+HUMAN_PREFIX = "human:"
+
+
+def queue_human_analysis(session, business, phone, message_id, cutoff):
+    """Coalesce a burst during sync, under the conversation projection's row lock."""
+    pending = session.scalar(select(CustomerAnalysis).where(
+        CustomerAnalysis.business_id == business, CustomerAnalysis.phone_number == phone,
+        CustomerAnalysis.status == "pending", CustomerAnalysis.attempts == 0,
+        CustomerAnalysis.command_id.startswith(HUMAN_PREFIX),
+    ).order_by(CustomerAnalysis.released_at.desc()).limit(1).with_for_update())
+    if pending:
+        pending.released_at = max(pending.released_at, cutoff)
+        return
+    key = (business, f"{HUMAN_PREFIX}{message_id}")
+    if not session.get(CustomerAnalysis, key):
+        session.add(CustomerAnalysis(business_id=business, command_id=key[1], phone_number=phone,
+                                     released_at=cutoff, retry_at=cutoff + HUMAN_DELAY))
 
 
 def consume_analysis(settings, sessions, business_id=None):
@@ -25,7 +43,8 @@ def consume_analysis(settings, sessions, business_id=None):
             CustomerAnalysis.business_id.in_(enabled),
             CustomerAnalysis.status.in_(("pending", "processing")),
             CustomerAnalysis.retry_at <= moment,
-        ).order_by(CustomerAnalysis.released_at).limit(1).with_for_update(skip_locked=True))
+        ).order_by(CustomerAnalysis.command_id.startswith(HUMAN_PREFIX),
+                   CustomerAnalysis.released_at).limit(1).with_for_update(skip_locked=True))
         if row is None:
             return
         if row.attempts >= MAX_ATTEMPTS:
@@ -35,6 +54,7 @@ def consume_analysis(settings, sessions, business_id=None):
         row.status, row.retry_at = "processing", moment + LEASE
         row.attempts += 1
         key, phone, cutoff, attempt = (row.business_id, row.command_id), row.phone_number, row.released_at, row.attempts
+        mode = "human" if row.command_id.startswith(HUMAN_PREFIX) else "return"
         previous = session.scalar(select(CustomerAnalysis).where(
             CustomerAnalysis.business_id == key[0], CustomerAnalysis.phone_number == phone,
             CustomerAnalysis.status == "done", CustomerAnalysis.released_at < cutoff,
@@ -45,13 +65,14 @@ def consume_analysis(settings, sessions, business_id=None):
     status, report = "done", {}
     try:
         gateway = BotSourceAdapter(settings.businesses[key[0]], test_mode=settings.bot_test_mode)
-        report = gateway.return_analysis(phone, cutoff, int(prior.get("checkpoint", 0)))
+        report = gateway.return_analysis(phone, cutoff, int(prior.get("checkpoint", 0)), mode=mode)
         if "summary" not in report:
             report = {**prior, **report}
         else:
             report["labels"] = sorted(set(prior.get("labels", [])) | set(report.get("labels", [])))
             if any(label in report["labels"] for label in ("cliente_con_pedido", "cliente_recurrente")):
                 report["labels"] = [label for label in report["labels"] if label != "cliente_nuevo_sin_comprar"]
+        report["mode"] = mode
     except SourceFailure as error:
         code = str(error)
         retriable = code == "customer_analysis_network_error" or code.startswith("customer_analysis_http_5")

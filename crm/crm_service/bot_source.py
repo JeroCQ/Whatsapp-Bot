@@ -69,10 +69,10 @@ class BotSourceAdapter:
     def conversation(self, table: str, phone: str) -> list[dict[str, Any]]:
         return self.page(table, after=None, limit=1, phone_number=phone)
 
-    def return_analysis(self, phone: str, cutoff: datetime, after_id: int = 0) -> dict[str, Any]:
+    def return_analysis(self, phone: str, cutoff: datetime, after_id: int = 0, *, mode: str = "return") -> dict[str, Any]:
         path = f"/internal/crm/v1/businesses/{quote(self.business.id, safe='')}/source/return-analysis"
         try:
-            response = self.client.post(path, params={"phone": phone, "cutoff": cutoff.isoformat(), "after_id": after_id},
+            response = self.client.post(path, params={"phone": phone, "cutoff": cutoff.isoformat(), "after_id": after_id, "mode": mode},
                                        timeout=httpx.Timeout(150, connect=5))
         except httpx.HTTPError:
             raise SourceFailure("customer_analysis_network_error") from None

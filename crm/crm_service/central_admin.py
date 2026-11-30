@@ -205,8 +205,12 @@ def create_admin_router(settings: Settings, actor_dependency: Callable[..., Acto
         rows = session.execute(statement.order_by(ModelUsageAttempt.observed_at.desc(),
             ModelUsageAttempt.business_id, ModelUsageAttempt.attempt_id).limit(limit + 1)).all()
         fields = list(AttemptInput.model_fields)
+        from crm_service.commercial import estimate_attempt, model_rates
+        rates = model_rates()
         items = [{**{key: getattr(row, key) for key in fields if key != "conversation_id"},
-                  "conversation_id": conversation, "cost": None, "cost_status": "unavailable"} for row, conversation in rows[:limit]]
+                  "conversation_id": conversation, "cost": float(cost) if cost is not None else None,
+                  "cost_status": "estimated" if cost is not None else "unavailable"}
+                 for row, conversation in rows[:limit] for cost in [estimate_attempt(row, rates)]]
         if format == "csv":
             def export() -> Iterator[str]:
                 buffer = io.StringIO()

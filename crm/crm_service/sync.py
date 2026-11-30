@@ -514,6 +514,21 @@ class Synchronizer:
                               with_for_update=True, populate_existing=True)
             result = classify(source.state, messages, source.handoff, now(), warnings,
                               previous=row.classification if row else None)
+            if business.id in self.settings.customer_insights_businesses:
+                from crm_service.customer_analysis import queue_human_analysis
+                previous_id = (row.classification.get("live_analysis_message_id", 0) if row else 0) or 0
+                moment = now()
+                latest_id = max((int(message["id"]) for message in messages
+                                 if message["created_at"] >= moment - timedelta(minutes=10)
+                                 and (message["role"] == "user" or (
+                                     message["role"] == "asesor" and
+                                     message["metadata"].get("delivery_status") in {"accepted", "sent", "delivered", "read"}
+                                 ))), default=0)
+                if (row and baseline and latest_id > previous_id and result["bucket"] == "human_active"
+                        and source.state.get("is_paused") is True):
+                    queue_human_analysis(session, business.id, source.phone_number, latest_id, moment)
+                    previous_id = latest_id
+                result["live_analysis_message_id"] = previous_id
             prior_human = bool(row and row.bucket in {"awaiting_human", "human_active"} and row.classification.get("in_human_inbox") is not False)
             entering = result["bucket"] == "awaiting_human" and result.get("in_human_inbox", True) and not prior_human
             incoming_id = max((int(m["id"]) for m in messages if m["role"] == "user"), default=0)
