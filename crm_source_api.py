@@ -3,6 +3,8 @@
 import hmac
 import json
 import re
+from functools import partial
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -126,7 +128,8 @@ def create_source_router(settings, reader_factory):
 
     @router.post("/internal/crm/v1/businesses/{business_id}/source/return-analysis")
     def return_analysis(business_id: str, request: Request, phone: str = Query(max_length=200),
-                        cutoff: str = Query(max_length=64), after_id: int = Query(default=0, ge=0)):
+                        cutoff: str = Query(max_length=64), after_id: int = Query(default=0, ge=0),
+                        mode: Literal["return", "human"] = "return"):
         authorize(business_id, request)
         if not getattr(settings, "CRM_CUSTOMER_INSIGHTS_ENABLED", False):
             raise HTTPException(404, "Customer analysis unavailable")
@@ -145,7 +148,8 @@ def create_source_router(settings, reader_factory):
             context = resolve_context(settings, business_id, str(settings.WA_PHONE_NUMBER_ID), phone,
                                       f"return-analysis:{uuid4()}", supabase.legacy)
             with processing_scope(context):
-                result = analyze_return(supabase, phone, through, generate_return_analysis, after_id)
+                generate = partial(generate_return_analysis, mode=mode)
+                result = analyze_return(supabase, phone, through, generate, after_id, mode=mode)
             return {"business_id": business_id, "phone_number": phone, "result": result}
         except Exception:
             raise HTTPException(503, "Customer analysis unavailable") from None

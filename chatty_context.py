@@ -38,8 +38,19 @@ class RuntimeCollector(UsageCollector):
     def _submit(self, kind, payload):
         context = current_context()
         if context is not None:
-            super()._submit(kind, {"runtime_version": context.publication_version,
-                                  "channel_id": context.channel_id, "record": payload})
+            envelope = {"runtime_version": context.publication_version,
+                        "channel_id": context.channel_id, "record": payload}
+            if kind == "attempt":
+                # RQ forks and can exit immediately after a job. A daemon
+                # queue is insufficient for the actual billable provider call.
+                try:
+                    self._emit(kind, envelope)
+                    self.accepted_events += 1
+                except Exception:
+                    self.failed_events += 1
+                    logger.warning("usage_sink_failed")
+            else:
+                super()._submit(kind, envelope)
 
 
 class PilotContextError(RuntimeError):
@@ -71,13 +82,13 @@ def registry_origin():
     return value
 
 
-def registry_request(config, method, path, *, params=None, body=None, origin=None):
+def registry_request(config, method, path, *, params=None, body=None, origin=None, timeout=(2, 3)):
     secret = str(getattr(config, "CRM_BOT_CONTROL_SECRET", ""))
     if len(secret) < 32:
         raise PilotContextError("pilot_server_secret_unavailable")
     try:
         with requests.request(method, (origin or registry_origin()) + path, params=params, json=body,
-                              headers={"X-CRM-Bot-Secret": secret}, timeout=(2, 3),
+                              headers={"X-CRM-Bot-Secret": secret}, timeout=timeout,
                               allow_redirects=False, stream=True) as response:
             if response.status_code != 200:
                 raise PilotContextError("pilot_registry_rejected")
@@ -136,7 +147,7 @@ def resolve_context(config, business_id, channel_id, phone, event_id, client):
             if collector is None:
                 def emit(kind, envelope):
                     registry_request(config, "POST", f"/internal/runtime/businesses/{business_id}/usage/{kind}",
-                                     body=envelope, origin=os.environ["CHATTY_RUNTIME_URL"].rstrip("/"))
+                                     body=envelope, origin=os.environ["CHATTY_RUNTIME_URL"].rstrip("/"), timeout=(0.8, 1.5))
                 collector = RuntimeCollector(emit, enabled=True)
                 _collectors["central:" + business_id] = collector
         context = BusinessContext(business_id, phone, str(channel_id), int(runtime["version"]),

@@ -649,8 +649,14 @@ class MediaService:
                 self._recover(row), range_header=range_header, if_range=if_range
             )
 
+    def photo_input(self, phone: str, asset_id: str):
+        row = self._get(phone, asset_id)
+        if row.get("status") != "ready" or row.get("direction") != "inbound" or row.get("kind") != "image":
+            raise MediaError("photo_not_available", 404)
+        return self._stream(row, range_header=None, if_range=None, timeout=(2, 3))
+
     def _stream(
-        self, row: dict[str, Any], *, range_header: str | None, if_range: str | None
+        self, row: dict[str, Any], *, range_header: str | None, if_range: str | None, timeout=HTTP_TIMEOUT,
     ) -> tuple[Iterator[bytes], int, dict[str, str]]:
         size = int(row["size_bytes"])
         etag = '"' + str(row["sha256"]) + '"'
@@ -663,7 +669,7 @@ class MediaService:
             self._url(row["storage_key"], authenticated=True),
             headers=headers,
             stream=True,
-            timeout=HTTP_TIMEOUT,
+            timeout=timeout,
             allow_redirects=False,
         )
         if response.status_code not in {200, 206}:
