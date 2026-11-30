@@ -3,15 +3,40 @@
 import math
 import random
 import time
+from contextlib import contextmanager
+from uuid import uuid4
 
 from google.genai import types
 
 from gemini_retry import call_gemini_with_retry
-from chatty_context import current_context
+from chatty_context import current_context, processing_scope, resolve_context
 
 
 class GeminiOperationTimeout(RuntimeError):
     """The operation budget expired; another provider attempt must not start."""
+
+
+@contextmanager
+def meter_gemini_attempt(operation, model_name, attempt_index, *, trace_id):
+    context = current_context()
+    if context is None and model_name:
+        from central_runtime_client import metadata
+        if metadata().get("mode") == "central":
+            try:
+                from config import config
+                from database import supabase
+                context = resolve_context(config, config.BUSINESS_ID, str(config.WA_PHONE_NUMBER_ID),
+                                          "system:" + operation, trace_id, supabase.legacy)
+            except Exception:
+                context = None
+    if not context or not context.collector or not model_name:
+        yield None
+        return
+    with processing_scope(context), context.collector.attempt(
+        business_id=context.business_id, conversation_id=context.phone_number, turn_id=context.turn_id,
+        attempt_index=attempt_index, purpose=operation, model_name=model_name,
+    ) as observation:
+        yield observation
 
 
 def run_gemini(
@@ -42,6 +67,7 @@ def run_gemini(
         raise ValueError("Gemini timeout limits must be finite and positive")
     deadline = monotonic() + operation_timeout_seconds
     attempt_index = 0
+    trace_id = str(uuid4())
 
     def remaining_budget():
         remaining = deadline - monotonic()
@@ -59,15 +85,11 @@ def run_gemini(
                 timeout=max(1, int(request_seconds * 1000)),
                 retry_options=types.HttpRetryOptions(attempts=1),
             )
-            context = current_context()
-            if not context or not context.collector or not model_name:
-                return generate(options)
             attempt_index += 1
-            with context.collector.attempt(business_id=context.business_id,
-                    conversation_id=context.phone_number, turn_id=context.turn_id,
-                    attempt_index=attempt_index, purpose=operation, model_name=model_name) as observation:
+            with meter_gemini_attempt(operation, model_name, attempt_index, trace_id=trace_id) as observation:
                 response = generate(options)
-                observation.observe_response(response)
+                if observation is not None:
+                    observation.observe_response(response)
                 return response
         finally:
             semaphore.release()
