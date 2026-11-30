@@ -1445,12 +1445,14 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
 
     incoming_text = f"[Archivo/{effective_media_type}] {message_body or ''}" if effective_media_id else (message_body or "")
     attachment = None
+    archive = None
     if effective_media_id and media_enabled(config):
         # Archive the original even while human control is active, before any
         # transcription attempt. A storage/transcription failure never blocks
         # reception or releases the bot's authoritative pause.
         try:
-            attachment = MediaService(config, supabase).capture_inbound(
+            archive = MediaService(config, supabase)
+            attachment = archive.capture_inbound(
                 sender_phone, str(current_trace().get("source_event_id") or ""),
                 effective_media_id, mime_type or "", filename or "", effective_media_type or "document",
             )
@@ -1459,9 +1461,18 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                               reason="private_media_unavailable", result="original_pending")
     with message_trace(input_type=effective_media_type or "text"):
         metadata = {"attachments": [attachment]} if attachment else {}
+        if is_image:
+            from photo_triage import classify_photo
+            photo = classify_photo(supabase, archive, sender_phone, current_trace().get("source_event_id"),
+                                   attachment, message_body)
+            metadata["photo_triage"] = photo
+        else:
+            photo = None
         if current_trace().get("ad_topic") in {"general", "postres_keto"}:
             metadata["ad_topic"] = current_trace()["ad_topic"]
         save_message_log(sender_phone, "user", incoming_text, metadata=metadata)
+    if photo:
+        update_trace(photo_triage=photo)
 
     preferences = follow_up_preference_patch(message_body or "", state_record)
     agreed_date = customer_agreed_not_before(message_body or "", customer_message_received_at,

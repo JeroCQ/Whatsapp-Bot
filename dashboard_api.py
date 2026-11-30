@@ -155,8 +155,15 @@ class GeminiAdapter:
         from google import genai
         self.client = genai.Client(api_key=config.GEMINI_API_KEY)
 
-    def generate(self, prompt: str, *, json_schema: Any = None, system_instruction: str | None = None) -> str:
+    def generate(self, prompt: str, *, json_schema: Any = None, system_instruction: str | None = None,
+                 purpose: str = "dashboard_format_instruction") -> str:
         from google.genai import errors, types
+        from gemini_runtime import meter_gemini_attempt
+        from uuid import uuid4
+
+        trace_id = str(uuid4())
+        if json_schema == "si_changes":
+            purpose = "dashboard_generate_instruction_changes"
         kwargs = {}
         if system_instruction:
             kwargs["system_instruction"] = system_instruction
@@ -176,13 +183,16 @@ class GeminiAdapter:
                 ),
             )
         last_error = None
-        for model_name in config.GEMINI_DASHBOARD_MODELS:
+        for index, model_name in enumerate(config.GEMINI_DASHBOARD_MODELS, 1):
             try:
-                response = self.client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(**kwargs),
-                )
+                with meter_gemini_attempt(purpose, model_name, index, trace_id=trace_id) as observation:
+                    response = self.client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(**kwargs),
+                    )
+                    if observation is not None:
+                        observation.observe_response(response)
                 return response.text or ""
             except errors.APIError as exc:
                 status_code = getattr(exc, "code", None)
@@ -921,6 +931,7 @@ def dashboard_health(
         answer = gemini.generate(
             "Responde únicamente OK.",
             system_instruction="Esta es una comprobación de salud. Responde únicamente OK.",
+            purpose="dashboard_health_check",
         )
         if not answer.strip():
             raise RuntimeError("Gemini devolvió una respuesta vacía")
