@@ -103,6 +103,7 @@ def catalogs_for_customer_request(
     text: str,
     catalog: dict[str, "PresavedFile"],
     history: list[dict] | None = None,
+    *, primary_catalog_id: str = "",
 ) -> list[str]:
     """Resolve explicit catalog requests without asking the model to know deployment IDs.
 
@@ -130,6 +131,8 @@ def catalogs_for_customer_request(
     wholesale_intent = bool(re.search(r"mayorista|mayoreo|por\s+mayor|distrib|distibu|b2b|maquila", normalized))
     if not catalog_intent and not ingredient_intent:
         return []
+    if primary_catalog_id in catalog and not wholesale_intent and not ingredient_intent:
+        return [primary_catalog_id]
 
     def specialization(item: PresavedFile) -> tuple[int, int, int, str]:
         metadata = f"{item.id} {item.description} {item.filename or ''} {item.default_caption or ''}"

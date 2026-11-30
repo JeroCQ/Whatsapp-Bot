@@ -9,6 +9,73 @@ def _normal(text: str) -> str:
     return unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower()
 
 
+_STORE_QUESTION = re.compile(
+    r"(?:(?:hola|buenas)\s*,?\s*)?(?:(?:me\s+)?(?:puedes?\s+)?(?:das?|d[aá]me|envia(?:me|s)?|manda(?:me|s)?|comparte(?:me|s)?)\s+)?"
+    r"(?:(?:la\s+)?(?:direccion|ubicacion)(?:\s+(?:de (?:tanaka|la bodega|la sede)|del punto de venta))?|"
+    r"donde\s+(?:(?:estan|esta)(?:\s+ubicad[oa]s?)?|quedan?|los encuentro|puedo recoger(?: el pedido)?))(?:\s+por favor)?"
+)
+
+
+def asks_storefront(text: str) -> bool:
+    return bool(_STORE_QUESTION.fullmatch(_normal(text).strip(" .¿?¡!,")))
+
+
+def ad_topic(referral) -> str:
+    """Use only a known topic from the signed Meta referral, never copy ad text into a prompt."""
+    if not isinstance(referral, dict) or referral.get("source_type") != "ad":
+        return ""
+    source_id = referral.get("source_id")
+    if not isinstance(source_id, str) or not source_id.isascii() or not source_id.isdigit() or len(source_id) > 32:
+        return ""
+    copy = " ".join(str(referral.get(key) or "")[:400] for key in ("headline", "body"))
+    return "postres_keto" if re.search(r"\b(?:postres? keto|tanaketo)\b", _normal(copy)) else "general"
+
+
+_QUICK_PRICE = re.compile(
+    r"(?:(?:hola|buenas)\s*,?\s*)?(?:me (?:das|envias|dices) (?:el )?)?"
+    r"(?:precios?(?:\s+(?:de|del|de la|de los))?|cuanto (?:cuesta|cuestan|vale|valen))\s+"
+    r"(?:el |la |los |las )?(brownie(?: keto)?|galleta(?: keto| con proteina)?|fitbonos?|pan de yuca(?: fit)?|almojabanas?)"
+    r"(?:\s+(?:de |x\s*)?(\d{1,3})(?:\s*(?:g(?:r)?|unidades?))?)?(?:\s+por favor)?"
+)
+
+
+def tanaka_retail_reply(text: str, approved_instruction: str, referral_topic: str) -> str:
+    """Answer bounded queries from the active retail price table, without duplicating prices."""
+    normalized = _normal(text).strip(" .¿?¡!,")
+    price = _QUICK_PRICE.fullmatch(normalized)
+    ad_intro = bool(re.fullmatch(
+        r"(?:(?:hola|buenas)[\s,!]+)?(?:(?:quiero|quisiera|me gustaria recibir)\s+)?"
+        r"(?:(?:mas\s+)?(?:informacion|info)(?:\s+(?:de|sobre)\s+(?:los\s+)?postres keto(?: de tanaka)?)?|"
+        r"me interesan los postres keto(?: de tanaka)?)", normalized
+    ))
+    keto = ad_intro and (referral_topic == "postres_keto" or "postres keto" in normalized)
+    if ad_intro and referral_topic == "general" and not keto:
+        return "¡Hola! Soy Alexandra, asesora de Tanaka 😊 ¿Qué producto te interesa conocer?"
+    if not price and not keto:
+        return ""
+    rows = []
+    product = price[1].split()[0].rstrip("s") if price else ""
+    for line in approved_instruction.splitlines():
+        fields = [f.strip() for f in line.strip().strip("|").split("|")]
+        if not line.startswith("|") or len(fields) != 4 or not re.fullmatch(r"\$\d{1,3}(?:\.\d{3})+", fields[2]):
+            continue
+        name = _normal(fields[1])
+        if re.search(r"granel|para negocios|alfajor", name):
+            continue
+        if keto:
+            selected = name.startswith("galleta keto") or re.search(r"^brownie keto.*\b120gr\b", name)
+        elif product == "pan":
+            selected = name.startswith("pan de yuca fit")
+        else:
+            selected = name.startswith(product)
+        if selected and (not price or not price[2] or re.search(rf"(?<!\d){price[2]}\s*(?:und|gr|g)\b", name)):
+            rows.append(f"{fields[1]} · {fields[2]}")
+    if not rows or len(rows) > 3:
+        return ""
+    greeting = "¡Hola! Soy Alexandra, asesora de Tanaka 😊\n" if keto else ""
+    return greeting + "\n".join(rows) + "\n¿Quieres que te ayude a elegir una presentación?"
+
+
 def human_handoff_reason(text: str, keywords: tuple[str, ...]) -> str | None:
     """Match only explicitly configured whole words in the current inbound text."""
     normalized = _normal(text)
