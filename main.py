@@ -68,7 +68,7 @@ from queue_client import (
     claim_internal_alert,
     follow_ups_enabled,
 )
-from commercial_intents import FollowUpPlan, ad_topic, follow_up_plan, follow_up_suppression_reason, follow_up_preference_patch, human_control_active, customer_closes_without_pending_request, is_terminal_customer_message, normalize_follow_up_message
+from commercial_intents import FollowUpPlan, ad_topic, follow_up_delivery_text, follow_up_plan, follow_up_suppression_reason, follow_up_preference_patch, human_control_active, customer_closes_without_pending_request, is_terminal_customer_message
 from follow_up_policy import parse_timestamp, load_business_policy, resolve_follow_up_schedule, customer_agreed_not_before, next_eligible_contact_at, message_announces_opening
 from observability import operational_event, message_trace, current_trace, record_provider_message_id, update_trace
 from webhook_utils import (
@@ -294,6 +294,12 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
         operational_event("FOLLOW_UP_SKIPPED", phone=phone_number, stage=stage,
                           reason="disabled_by_configuration", attempt=attempt, result="not_sent")
         return {"status": "disabled_by_configuration"}
+    if message and message.strip():
+        message = follow_up_delivery_text(message, business_id=config.BUSINESS_ID, stage=stage, attempt=attempt)
+        if not message:
+            operational_event("FOLLOW_UP_SKIPPED", phone=phone_number, stage=stage,
+                              reason="tanaka_attempt_limit", attempt=attempt, result="not_sent")
+            return {"status": "tanaka_attempt_limit"}
     if not human_handoffs_enabled(config) and message and message.strip():
         # Jobs created before a mode change still carry their original text.
         # Apply the current customer-text policy before reserving or sending;
@@ -425,7 +431,7 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
             if started["status"] != "sending":
                 return event("attempt_" + started["status"])
             try:
-                send_whatsapp_message(phone_number, normalize_follow_up_message(message))
+                send_whatsapp_message(phone_number, message)
             except Exception as exc:
                 confirmed = isinstance(exc, ProviderError) and (exc.confirmed_not_sent or (exc.status is not None and 400 <= exc.status < 500))
                 outcome = "confirmed_failure" if confirmed else "unknown"
@@ -437,7 +443,7 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
                 return event(reason)
             result = finish_follow_up_attempt(phone_number, token, stage, attempt, lease, outcome="accepted",
                                               provider_message_id=current_trace().get("provider_message_id", ""))
-            save_message_log(phone_number, "model", normalize_follow_up_message(message))
+            save_message_log(phone_number, "model", message)
             return event("customer_silent", result["status"], "FOLLOW_UP_SENT")
 
 
@@ -1724,7 +1730,7 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                 not_before = None
             plan = follow_up_plan(ai_turn.response, delivered_files, ai_turn.follow_up_message,
                                   customer_message=message_body, state=new_state, handoff_requested=getattr(ai_turn, "handoff_requested", False),
-                                  not_before=not_before)
+                                  not_before=not_before, business_id=config.BUSINESS_ID)
             if plan is None:
                 operational_event("FOLLOW_UP_SKIPPED", phone=sender_phone, stage="DECISION",
                                   reason=follow_up_suppression_reason(message_body, state=new_state,

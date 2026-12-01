@@ -8,6 +8,7 @@ from commercial_intents import (
     DEFAULT_CATALOG_FOLLOW_UP_MESSAGE,
     b2b_actions,
     b2b_reason,
+    follow_up_delivery_text,
     follow_up_plan,
     is_terminal_customer_message,
     normalize_follow_up_message,
@@ -98,6 +99,24 @@ def test_incomplete_and_payment_stages_use_aggressive_cadences_and_context():
     assert incomplete.messages[0] == "Solo me falta tu barrio. ¿Dónde te encuentras?"
     assert payment.stage == "PAYMENT_PENDING"
     assert payment.delays_minutes == (8, 30, 120)
+
+
+def test_tanaka_reminders_vary_the_copy_and_limit_checkout_repeats():
+    first = "¿Te ayudo a elegir según lo que buscas?"
+    plan = follow_up_plan("Te comparto las opciones", ["catalogo_tanaka"], first, business_id="tanaka")
+    assert plan.delays_minutes == (30, 180, -1)
+    assert plan.messages[0] == first
+    assert len(set(plan.messages)) == 3
+    assert follow_up_delivery_text(first, business_id="tanaka", stage=plan.stage, attempt=2) == plan.messages[1]
+    assert follow_up_delivery_text(first, business_id="tanaka", stage=plan.stage, attempt=3) == plan.messages[2]
+    assert follow_up_delivery_text(first, business_id="tanaka", stage=plan.stage, attempt=4) == ""
+    assert follow_up_delivery_text(first, business_id="velvet", stage=plan.stage, attempt=2) == first
+    incomplete = follow_up_plan("¿Me confirmas el barrio?", [], first, business_id="tanaka")
+    payment = follow_up_plan("Tu total es $32.000. ¿Cómo deseas pagar?", ["catalogo_tanaka"], business_id="tanaka")
+    assert incomplete.stage == "INCOMPLETE_INTENT" and incomplete.delays_minutes == (45,)
+    assert payment.stage == "PAYMENT_PENDING" and payment.delays_minutes == (45,)
+    assert follow_up_delivery_text(first, business_id="tanaka", stage=payment.stage, attempt=2) == ""
+    assert follow_up_plan("Te comparto el catálogo", ["catalogo_tanaka"], "", business_id="tanaka") is None
 
 
 def test_deferred_delivery_is_resumed_at_next_service_opening():

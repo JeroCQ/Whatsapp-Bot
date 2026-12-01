@@ -131,12 +131,30 @@ _LEGACY_CATALOG_FOLLOW_UP_MESSAGE = (
     "¿Viste alguna opción que te gustara? Dime si prefieres panadería o postres "
     "y te recomiendo dos opciones con precio 😊"
 )
+_TANAKA_DISCOVERY_FOLLOW_UP = (
+    "Si todavía estás mirando opciones, con gusto te ayudo a elegir. 😊",
+    "¿Se te antoja algo dulce listo para comer o prefieres ideas para un desayuno rápido?",
+    "Si eres de chocolate, te puedo contar del brownie keto. Si prefieres algo salado, "
+    "te puedo recomendar dos opciones para el desayuno con sus precios. Cuando quieras, seguimos por aquí. 😊",
+)
 
 
 def normalize_follow_up_message(message: str) -> str:
     """Replace the obsolete shared template, including text in existing RQ jobs."""
     if message.strip() == _LEGACY_CATALOG_FOLLOW_UP_MESSAGE:
         return DEFAULT_CATALOG_FOLLOW_UP_MESSAGE
+    return message
+
+
+def follow_up_delivery_text(message: str, *, business_id: str, stage: str, attempt: int) -> str:
+    """Apply the current Tanaka copy to existing as well as newly queued jobs."""
+    message = normalize_follow_up_message(message)
+    if business_id != "tanaka" or not message.strip() or attempt == 1:
+        return message
+    if stage in {"INCOMPLETE_INTENT", "PAYMENT_PENDING"}:
+        return ""
+    if stage in {"FIRST_RESPONSE", "CATALOG_SENT"}:
+        return _TANAKA_DISCOVERY_FOLLOW_UP[attempt - 1] if 2 <= attempt <= 3 else ""
     return message
 
 
@@ -280,7 +298,7 @@ def unregistered_presentation_reason(text, approved_instruction):
     return None
 
 
-def follow_up_plan(response: str, requested_files: list[str], model_message: str | None = None, *, customer_message="", state=None, handoff_requested=False, not_before=None) -> FollowUpPlan | None:
+def follow_up_plan(response: str, requested_files: list[str], model_message: str | None = None, *, customer_message="", state=None, handoff_requested=False, not_before=None, business_id="") -> FollowUpPlan | None:
     """Choose a stage while keeping business-authored text or neutral defaults."""
     if follow_up_suppression_reason(customer_message, state=state, handoff_requested=handoff_requested, model_message=model_message):
         return None
@@ -289,15 +307,24 @@ def follow_up_plan(response: str, requested_files: list[str], model_message: str
     if not_before is not None:
         message = model_message or "Hola 😊 Retomamos en la fecha que acordamos. ¿Te ayudo a continuar con tu pedido?"
         return FollowUpPlan("DEFERRED_DELIVERY", (-1,), (message,))
-    if requested_files:
+    payment_pending = re.search(r"\b(comprobante|transferencia|pago|metodo de pago|total (?:es|de))\b", text)
+    if requested_files and not (business_id == "tanaka" and payment_pending):
+        if business_id == "tanaka":
+            return FollowUpPlan("CATALOG_SENT", (30, 180, -1), (model_message or _TANAKA_DISCOVERY_FOLLOW_UP[0], *_TANAKA_DISCOVERY_FOLLOW_UP[1:]))
         message = model_message or DEFAULT_CATALOG_FOLLOW_UP_MESSAGE
         return FollowUpPlan("CATALOG_SENT", (15, 120, -1), (message, message, message))
-    if re.search(r"\b(comprobante|transferencia|pago|metodo de pago|total (?:es|de))\b", text):
+    if payment_pending:
         message = model_message or "¿Te ayudo a dejarlo confirmado? Apenas completes el pago o me confirmes el método, seguimos con tu pedido 😊"
+        if business_id == "tanaka":
+            return FollowUpPlan("PAYMENT_PENDING", (45,), (message,))
         return FollowUpPlan("PAYMENT_PENDING", (8, 30, 120), (message, message, message))
     if model_message or re.search(r"\b(barrio|ciudad|domicilio|recog(?:er|ida)|cantidad|producto|combo)\b", text):
         message = model_message or "Te dejo adelantado lo que elegiste 😊 Solo me falta el siguiente dato para confirmar el total. ¿Me lo compartes?"
+        if business_id == "tanaka":
+            return FollowUpPlan("INCOMPLETE_INTENT", (45,), (message,))
         return FollowUpPlan("INCOMPLETE_INTENT", (10, 45, 180), (message, message, message))
+    if business_id == "tanaka":
+        return FollowUpPlan("FIRST_RESPONSE", (30, 180, -1), _TANAKA_DISCOVERY_FOLLOW_UP)
     message = model_message or "Hola 😊 ¿Quieres que te ayude a elegir la opción que mejor se ajuste a lo que buscas?"
     return FollowUpPlan("FIRST_RESPONSE", (10, 90, -1), (message, message, message))
 
