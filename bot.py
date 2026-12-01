@@ -37,7 +37,8 @@ from gemini_runtime import GeminiOperationTimeout, run_gemini
 from webhook_utils import is_simple_greeting
 from commercial_intents import (
     asks_storefront, b2b_actions, catalog_may_suppress_handoff, human_handoff_reason,
-    requests_photo_portfolio, tanaka_retail_reply, unregistered_presentation_reason,
+    requests_full_catalog_pdf, requests_general_products, requests_photo_portfolio,
+    tanaka_retail_reply, unregistered_presentation_reason,
 )
 from follow_up_policy import load_business_policy, parse_timestamp
 from human_support import human_handoffs_enabled
@@ -405,11 +406,15 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     if primary_catalog and primary_catalog not in FILE_CATALOG and "catalogo_pdf" in FILE_CATALOG:
         primary_catalog = "catalogo_pdf"
     portfolio = active_photo_portfolio(FILE_CATALOG, primary_catalog)
+    pdf_fallback = policy.photo_portfolio_pdf_fallback
     available_files = (
         {file_id: item for file_id, item in FILE_CATALOG.items() if file_id != primary_catalog}
-        if portfolio else FILE_CATALOG
+        if portfolio and not pdf_fallback else FILE_CATALOG
     )
-    system_instruction_with_files = extend_system_instruction(SYSTEM_INSTRUCTION, FILE_CATALOG, primary_catalog_id=primary_catalog)
+    system_instruction_with_files = extend_system_instruction(
+        SYSTEM_INSTRUCTION, FILE_CATALOG, primary_catalog_id=primary_catalog,
+        photo_portfolio_pdf_fallback=pdf_fallback,
+    )
     if not handoffs_enabled:
         system_instruction_with_files += "\n\n" + _BOT_ONLY_INSTRUCTION
     photo = current_trace().get("photo_triage") or {} if is_image else {}
@@ -516,6 +521,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     """
 
     failure_stage = "processing"
+    preapproved_retail_reply = ""
     try:
         started_at = time.perf_counter()
         wholesale_minimum = policy.wholesale_minimum_cop if policy.qualify_purchase_type else None
@@ -568,8 +574,18 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if not is_image and policy.storefront and asks_storefront(text):
             return BotTurn(with_hours(f"Estamos en {policy.storefront}. Puedes recoger tu pedido aquí 😊"),
                            [], follow_up_message="")
-        if (portfolio and not is_image and (not qualification_pending or opening_without_context)
-                and requests_photo_portfolio(text)):
+        catalog_request_can_be_answered_directly = not is_image and (
+            not qualification_pending or opening_without_context
+        )
+        general_products = pdf_fallback and requests_general_products(text)
+        full_catalog_requested = pdf_fallback and requests_full_catalog_pdf(text)
+        if (catalog_request_can_be_answered_directly and primary_catalog in available_files
+                and (full_catalog_requested or (not portfolio and general_products))):
+            next_step = purchase_type_question if qualification_pending else "¿Qué producto te interesa?"
+            return BotTurn(with_hours(next_step), [primary_catalog], send_files_before_response=True,
+                           follow_up_message="")
+        if (portfolio and catalog_request_can_be_answered_directly
+                and (requests_photo_portfolio(text) or general_products)):
             next_step = purchase_type_question if qualification_pending else "¿Qué producto te interesa?"
             return BotTurn(with_hours(f"Te comparto el portafolio en fotos. {next_step}"), list(portfolio),
                            follow_up_message="", photo_portfolio=True)
@@ -577,9 +593,14 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             reply = tanaka_retail_reply(text, SYSTEM_INSTRUCTION, ad_topic)
             if not reply and ad_topic in {"general", "postres_keto"} and is_simple_greeting(text):
                 reply = tanaka_retail_reply("más información", SYSTEM_INSTRUCTION, ad_topic)
-            if reply:
+            if reply and portfolio and pdf_fallback and "$" not in reply:
+                return BotTurn(with_hours(reply), list(portfolio), follow_up_message="", photo_portfolio=True)
+            # With photos active, the model chooses the attachment based on the
+            # exact variant. A product family can have pictured and unpictured sizes.
+            if reply and not (portfolio and pdf_fallback):
                 files = [primary_catalog] if primary_catalog in available_files and not has_successful_file_delivery(phone, primary_catalog) else []
                 return BotTurn(with_hours(reply), files, follow_up_message="", catalog_support_only=True)
+            preapproved_retail_reply = reply
         if not portfolio and not is_image and (not qualification_pending or opening_without_context) and catalog_may_suppress_handoff(text):
             # A direct request for a configured catalog is deterministic. It
             # must not wait for inference or disappear because a different
@@ -592,7 +613,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 return BotTurn(
                     with_hours(purchase_type_question if qualification_pending else "¿Qué producto te interesa o qué te gustaría pedir?"),
                     requested_files,
-                    send_files_before_response=not bool(primary_catalog),
+                    send_files_before_response=pdf_fallback or not bool(primary_catalog),
                 )
         failure_stage = "provider"
         response = _call_gemini(
@@ -616,8 +637,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         
         ai_data = _parse_gemini_response(response.text)
         
-        response_text = ai_data.get("response", "")
-        trigger_handoff = ai_data.get("trigger_handoff", False)
+        response_text = preapproved_retail_reply or ai_data.get("response", "")
+        trigger_handoff = ai_data.get("trigger_handoff", False) and not preapproved_retail_reply
         reason = ai_data.get("handoff_reason", "Transferencia por IA")
         payment_reason = _payment_text(reason)
         receipt_only = has_payment_review and not independent_request and not _INDEPENDENT_SUPPORT.search(payment_reason) and (
@@ -709,6 +730,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         requested_files = list(dict.fromkeys(
             file_id for file_id in ai_data.get("requested_files", []) if file_id in available_files
         ))
+        if preapproved_retail_reply:
+            requested_files = [file_id for file_id in requested_files if file_id in portfolio or file_id == primary_catalog]
         model_selected_available_file = bool(requested_files)
         resend_requested = is_explicit_file_resend_request(text)
         deterministic_files = catalogs_for_customer_request(
@@ -721,6 +744,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if not requested_files and deterministic_files:
             requested_files = deterministic_files
             print(f"[FILE CATALOG] Deterministic fallback selected={requested_files}")
+        if not requested_files and preapproved_retail_reply:
+            requested_files = [primary_catalog]
         if (
             requested_files
             and trigger_handoff
@@ -736,10 +761,16 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 purchase_type_question if qualification_pending
                 else "¿Qué producto te interesa o qué te gustaría pedir?"
             )
-        if not resend_requested:
+        sending_portfolio = (
+            pdf_fallback and bool(portfolio) and not is_image and not trigger_handoff
+            and set(requested_files) == set(portfolio)
+        )
+        if sending_portfolio:
+            requested_files = list(portfolio)
+        elif not resend_requested:
             requested_files = [file_id for file_id in requested_files
                                if file_id in deterministic_files or not has_successful_file_delivery(phone, file_id)]
-        if portfolio:
+        if portfolio and not sending_portfolio:
             extra_images = [file_id for file_id in requested_files if available_files[file_id].media_type == "image"][2:]
             requested_files = [file_id for file_id in requested_files if file_id not in extra_images]
         if not requested_files:
@@ -760,7 +791,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             follow_up_delay_minutes = max(1, min(int(ai_data.get("follow_up_delay_minutes", 120)), 10080))
         except (TypeError, ValueError):
             follow_up_delay_minutes = 120
-        if trigger_handoff or payment_status == "pending" or receipt_checkout:
+        if trigger_handoff or payment_status == "pending" or receipt_checkout or sending_portfolio or preapproved_retail_reply:
             follow_up_message = ""
         return BotTurn(
             with_hours(response_text),
@@ -770,6 +801,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             follow_up_delay_minutes,
             trigger_handoff,
             reason if trigger_handoff else "",
+            catalog_support_only=bool(preapproved_retail_reply),
+            photo_portfolio=sending_portfolio,
         )
 
     except Exception as e:
@@ -778,6 +811,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         )
         print("[ERROR GEMINI] Falló la inferencia con Gemini:" if provider_failure else "[ERROR BOT] Falló el procesamiento de la respuesta:")
         handoff_reason = _record_gemini_failure(e, "message_logic", started_at, phone, provider_failure=provider_failure)
+        if provider_failure and preapproved_retail_reply:
+            return BotTurn(with_hours(preapproved_retail_reply), [primary_catalog], follow_up_message="",
+                           catalog_support_only=True)
 
         if not handoffs_enabled:
             return BotTurn(

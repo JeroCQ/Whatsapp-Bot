@@ -71,6 +71,47 @@ def test_new_customer_request_is_not_cancelled_by_historical_delivery(routed_bot
     assert turn.send_files_before_response
 
 
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_photo_portfolio_keeps_complete_pdf_accessible(routed_bot, monkeypatch):
+    from file_catalog import PresavedFile
+
+    route, pauses = routed_bot
+    module = route.module
+    pdf = "catalogo_tanaka"
+    photos = ("catalogo_empanadas", "catalogo_arepas", "catalogo_postres")
+    module.FILE_CATALOG.clear()
+    module.FILE_CATALOG[pdf] = PresavedFile(pdf, "PDF completo", "document", portfolio_photo_ids=photos)
+    module.FILE_CATALOG.update({file_id: PresavedFile(file_id, file_id, "image") for file_id in photos})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_call_gemini", lambda *a: pytest.fail("An explicit portfolio request needs no inference"))
+        for message in ("¿Qué productos venden?", "Mándame el portafolio"):
+            turn = module.process_message_logic("57300", message)
+            assert turn.requested_files == list(photos)
+            assert turn.photo_portfolio
+        for message in ("¿Qué más tienen?", "Mándame el catálogo completo", "¿Me envías el PDF?"):
+            turn = module.process_message_logic("57300", message)
+            assert turn.requested_files == [pdf]
+            assert not turn.photo_portfolio
+
+    for message, selected in (
+        ("¿Cuánto vale el yogur de frutos rojos?", [pdf]),
+        ("¿Cuánto valen las empanadas Cambray?", [photos[0]]),
+        ("¿Los postres vienen listos para comer?", []),
+        ("Hola, me interesa conocer el surtido inicial", list(reversed(photos))),
+    ):
+        turn = route(message, {"response": "Respuesta de prueba", "requested_files": selected})
+        assert turn.requested_files == (list(photos) if len(selected) > 2 else selected)
+    turn = route("¿Cuánto cuesta el brownie de 120 g?", {
+        "response": "Precio de prueba $99.000",
+        "requested_files": [photos[2]],
+        "trigger_handoff": True,
+    })
+    assert "$23.000" in turn.response and "$99.000" not in turn.response
+    assert turn.requested_files == [photos[2]]
+    assert pauses == []
+
+
 def test_no_attachment_claim_remains_when_an_incidental_file_is_not_sent(routed_bot, monkeypatch):
     route, _ = routed_bot
     monkeypatch.setattr(route.module, "has_successful_file_delivery", lambda *_: True)

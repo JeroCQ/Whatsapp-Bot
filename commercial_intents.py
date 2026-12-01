@@ -226,6 +226,34 @@ def requests_photo_portfolio(text: str) -> bool:
     ))
 
 
+def requests_full_catalog_pdf(text: str) -> bool:
+    """Keep the complete catalog available on an unmistakable retail request."""
+    normalized = _normal(text).strip(" .¿?¡!,")
+    if requests_photo_portfolio(text) and re.search(r"\bcompleto\b", normalized) and "en fotos" not in normalized:
+        return True
+    return bool(re.fullmatch(
+        r"(?:(?:hola|buenas)[\s,!]+)?(?:(?:me|nos)\s+)?"
+        r"(?:(?:puedes|podrias|pueden|podrian)\s+(?:(?:me|nos)\s+)?)?"
+        r"(?:(?:quiero(?: ver)?|necesito|dame|envia\w*|manda\w*|pas[ae]\w*|compart\w*)\s+)?"
+        r"(?:(?:el\s+)?(?:catalogo|portafolio)(?:\s+completo)?\s+(?:en\s+)?pdf|"
+        r"(?:el\s+)?pdf(?:\s+(?:del catalogo|completo))?|"
+        r"mas\s+(?:opciones|productos)(?:\s+(?:tienen|venden|ofrecen))?|"
+        r"que\s+mas\s+(?:tienen|venden|ofrecen)|"
+        r"muestr(?:a|e)(?:me|nos)\s+mas)(?:\s+por favor)?",
+        normalized,
+    ))
+
+
+def requests_general_products(text: str) -> bool:
+    normalized = _normal(text).strip(" .¿?¡!,")
+    return bool(re.fullmatch(
+        r"(?:(?:hola|buenas)[\s,!]+)?(?:que\s+(?:(?:productos|opciones)\s+)?(?:tienen|venden|ofrecen|manejan)|"
+        r"(?:(?:me|nos)\s+)?(?:pueden\s+)?(?:envia\w*\s+|manda\w*\s+|ver\s+)?"
+        r"(?:la\s+)?lista\s+de\s+(?:productos|precios))(?:\s+por favor)?",
+        normalized,
+    ))
+
+
 def catalog_may_suppress_handoff(text, *, deterministic_handoff_reason=None, model_reason=""):
     """Only a simple catalog request can replace an unnecessary model handoff."""
     if deterministic_handoff_reason or b2b_reason(text):

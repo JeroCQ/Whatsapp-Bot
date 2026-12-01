@@ -220,7 +220,8 @@ def load_file_catalog(raw_json: str, variable_name: str = "PRESAVED_FILES_JSON")
     return result
 
 
-def catalog_prompt(catalog: dict[str, PresavedFile], *, primary_catalog_id: str = "") -> str:
+def catalog_prompt(catalog: dict[str, PresavedFile], *, primary_catalog_id: str = "",
+                   photo_portfolio_pdf_fallback: bool = False) -> str:
     """Expose only the configured file choices and their intended use to Gemini."""
     if not catalog:
         return "No hay archivos preguardados configurados. Devuelve requested_files=[] siempre."
@@ -234,14 +235,22 @@ def catalog_prompt(catalog: dict[str, PresavedFile], *, primary_catalog_id: str 
         "La introducción breve puede conservar un único siguiente paso comercial si ya existe una compra activa; no conviertas una consulta informativa aislada en presión de venta.",
     ]
     portfolio = active_photo_portfolio(catalog, primary_catalog_id)
-    if portfolio:
+    if portfolio and photo_portfolio_pdf_fallback:
+        lines.append(
+            f"Para una consulta general incluye el portafolio inicial completo en este orden: "
+            f"{', '.join(portfolio)}. Para una consulta específica, "
+            f"envía solo las fichas pertinentes del portafolio si muestran la referencia solicitada. "
+            f"Si pide ver más opciones, solicita el catálogo completo/PDF o consulta un producto "
+            f"del catálogo sin una ficha que muestre esa referencia, usa {primary_catalog_id!r} (PDF completo)."
+        )
+    elif portfolio:
         lines.append(
             "El bot envía el portafolio en fotos al recibir una petición del catálogo completo. "
             "En consultas de productos, responde la pregunta y adjunta hasta dos fotos pertinentes. "
             "Si la consulta es general, resume las categorías y pregunta cuál interesa."
         )
     for item in catalog.values():
-        if portfolio and item.id == primary_catalog_id:
+        if portfolio and item.id == primary_catalog_id and not photo_portfolio_pdf_fallback:
             continue
         extras = f"; texto predeterminado: {item.default_caption}" if item.default_caption else ""
         lines.append(f"- ID {item.id!r} ({item.media_type}): {item.description}{extras}")
@@ -284,6 +293,9 @@ def merge_managed_catalogs(
     return catalog
 
 
-def extend_system_instruction(base_instruction: str, catalog: dict[str, PresavedFile], *, primary_catalog_id: str = "") -> str:
+def extend_system_instruction(base_instruction: str, catalog: dict[str, PresavedFile], *, primary_catalog_id: str = "",
+                              photo_portfolio_pdf_fallback: bool = False) -> str:
     """Append file capabilities without editing or replacing the business prompt."""
-    return f"{base_instruction.rstrip()}\n\n{catalog_prompt(catalog, primary_catalog_id=primary_catalog_id)}\n"
+    file_instructions = catalog_prompt(catalog, primary_catalog_id=primary_catalog_id,
+                                       photo_portfolio_pdf_fallback=photo_portfolio_pdf_fallback)
+    return f"{base_instruction.rstrip()}\n\n{file_instructions}\n"
