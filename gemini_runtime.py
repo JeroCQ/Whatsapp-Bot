@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from google.genai import types
 
+from gemini_errors import gemini_error_status_code
 from gemini_retry import call_gemini_with_retry
 from chatty_context import current_context, processing_scope, resolve_context
 
@@ -45,6 +46,7 @@ def run_gemini(
     *,
     semaphore,
     model_name=None,
+    fallback=None,
     request_timeout_seconds=20,
     operation_timeout_seconds=60,
     attempts=3,
@@ -55,12 +57,13 @@ def run_gemini(
     monotonic=time.monotonic,
     uniform=random.uniform,
 ):
-    """Pass fresh HttpOptions to ``generate`` for every permitted attempt.
+    """Pass fresh HttpOptions to each permitted attempt.
 
     The budget includes semaphore contention and backoff. Request timeouts are
     clipped to its remaining value; HTTPX applies them to individual network
     phases, so they cannot guarantee interruption at an absolute wall-clock
-    deadline while a request is already in flight.
+    deadline while a request is already in flight. An optional (model, generate)
+    fallback can occupy one existing retry slot after a provider 5xx.
     """
     limits = (request_timeout_seconds, operation_timeout_seconds)
     if any(not math.isfinite(value) or value <= 0 for value in limits):
@@ -68,6 +71,8 @@ def run_gemini(
     deadline = monotonic() + operation_timeout_seconds
     attempt_index = 0
     trace_id = str(uuid4())
+    remaining_fallback = fallback
+    primary_failure = None
 
     def remaining_budget():
         remaining = deadline - monotonic()
@@ -76,7 +81,7 @@ def run_gemini(
         return remaining
 
     def limited_call():
-        nonlocal attempt_index
+        nonlocal attempt_index, remaining_fallback, primary_failure
         if not semaphore.acquire(timeout=remaining_budget()):
             raise GeminiOperationTimeout("gemini_concurrency_wait_expired")
         try:
@@ -86,11 +91,26 @@ def run_gemini(
                 retry_options=types.HttpRetryOptions(attempts=1),
             )
             attempt_index += 1
-            with meter_gemini_attempt(operation, model_name, attempt_index, trace_id=trace_id) as observation:
-                response = generate(options)
-                if observation is not None:
-                    observation.observe_response(response)
-                return response
+            active_model, active_generate = model_name, generate
+            fallback_for = primary_failure
+            if fallback_for is not None and remaining_fallback is not None:
+                active_model, active_generate = remaining_fallback
+                remaining_fallback = primary_failure = None
+            try:
+                with meter_gemini_attempt(operation, active_model, attempt_index, trace_id=trace_id) as observation:
+                    response = active_generate(options)
+                    if observation is not None:
+                        observation.observe_response(response)
+                    return response
+            except Exception as error:
+                status = gemini_error_status_code(error)
+                if fallback_for is not None and status == 404:
+                    # Meter the actual failed request, then preserve the
+                    # primary 5xx for the existing retry classifier.
+                    raise fallback_for from None
+                if remaining_fallback is not None and status in {500, 502, 503, 504}:
+                    primary_failure = error
+                raise
         finally:
             semaphore.release()
 

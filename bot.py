@@ -62,11 +62,16 @@ _gemini_semaphore = threading.BoundedSemaphore(config.GEMINI_MAX_CONCURRENT)
 
 def _call_gemini(operation: str, generate, *, attempts=None, model_name="gemini-flash-latest"):
     """Bound provider calls and this process's semaphore wait before handoff."""
+    fallback = None
+    if operation == "message_logic":
+        fallback_model = "gemini-3.1-flash-lite"
+        fallback = (fallback_model, lambda options: generate(options, model_name=fallback_model))
     return run_gemini(
         operation,
         generate,
         semaphore=_gemini_semaphore,
         model_name=model_name,
+        fallback=fallback,
         request_timeout_seconds=config.GEMINI_REQUEST_TIMEOUT_SECONDS,
         operation_timeout_seconds=config.GEMINI_OPERATION_TIMEOUT_SECONDS,
         attempts=config.GEMINI_RETRY_ATTEMPTS if attempts is None else attempts,
@@ -536,8 +541,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         failure_stage = "provider"
         response = _call_gemini(
             "message_logic",
-            lambda http_options: client.models.generate_content(
-                model="gemini-flash-latest",
+            lambda http_options, model_name="gemini-flash-latest": client.models.generate_content(
+                model=model_name,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     http_options=http_options,
