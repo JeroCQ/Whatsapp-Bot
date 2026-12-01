@@ -8,7 +8,7 @@ from sqlalchemy import func, or_
 
 from crm_service.models import CRMConversation
 
-QUEUE_ROUTING_VERSION = 1
+QUEUE_ROUTING_VERSION = 2
 
 
 def customer_queue(state: dict[str, Any]) -> tuple[str, bool]:
@@ -29,7 +29,7 @@ def customer_queue(state: dict[str, Any]) -> tuple[str, bool]:
 
 
 def project_queue(state: dict[str, Any], previous: dict[str, Any], entering: bool) -> dict[str, Any]:
-    """Route an unowned handoff, preserving transfers and newer command authority."""
+    """Route unowned handoffs and keep a classified AI case in the right queue."""
     version = state.get("crm_control_version")
     version = version if type(version) is int and version >= 0 else None
     checkpoint = previous.get("queue_control_version")
@@ -38,10 +38,20 @@ def project_queue(state: dict[str, Any], previous: dict[str, Any], entering: boo
     newer = waiting and version is not None and checkpoint is not None and version > checkpoint
     repair = waiting and checkpoint is None and not previous.get("queue_transferred")
     reroute = entering or not previous.get("attention_queue") or newer or repair
-    if checkpoint is not None and (version is None or version < checkpoint):
+    fresh = checkpoint is None or (version is not None and version >= checkpoint)
+    unowned_ai = (fresh and version is not None and state.get("is_paused") is False
+                  and state.get("crm_control_phase") == "ai" and not state.get("crm_control_owner"))
+    release = previous.get("inbox_release") or {}
+    returned = (unowned_ai and release.get("kind") == "return"
+                and release.get("control_version") == version)
+    transferred = bool(previous.get("queue_transferred")) and not returned
+    candidate, uncertain = customer_queue(state)
+    if unowned_ai and not transferred and not uncertain:
+        reroute = reroute or candidate != previous.get("attention_queue") or bool(previous.get("queue_needs_classification"))
+    if not fresh:
         reroute = False  # A stale source snapshot cannot undo a confirmed take/transfer.
     if reroute:
-        queue, unknown = customer_queue(state)
+        queue, unknown = candidate, uncertain
     else:
         queue = str(previous.get("attention_queue") or "retail")
         unknown = bool(previous.get("queue_needs_classification", False))
@@ -50,7 +60,7 @@ def project_queue(state: dict[str, Any], previous: dict[str, Any], entering: boo
         "queue_needs_classification": unknown,
         "queue_routing_version": QUEUE_ROUTING_VERSION,
         "queue_control_version": max(v for v in (version, checkpoint, -1) if v is not None),
-        "queue_transferred": bool(previous.get("queue_transferred") and not reroute),
+        "queue_transferred": transferred and not reroute,
     }
 
 

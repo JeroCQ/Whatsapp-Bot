@@ -22,6 +22,7 @@ WAITING = {
     "crm_control_version": 7, "handoff_reason": "B2B_HIGH_VALUE: interés en venta al por mayor",
     "customer_data": {"tipo_cliente": "Detal"},
 }
+AI = {"is_paused": False, "crm_control_phase": "ai", "crm_control_owner": None, "crm_control_version": 7}
 
 
 def test_current_b2b_handoff_overrides_missing_or_stale_type_not_an_old_resolved_reason():
@@ -46,6 +47,43 @@ def test_unowned_handoff_repairs_old_queue_but_preserves_manual_transfer_and_new
     assert project_queue(WAITING, owned, False)["attention_queue"] == "retail"
     human = {**WAITING, "crm_control_phase": "human", "crm_control_owner": "operator:memos", "crm_control_version": 8}
     assert project_queue(human, old, False)["attention_queue"] == "retail"
+
+
+def test_ai_classification_updates_queue_without_a_handoff_and_preserves_control():
+    old = {"attention_queue": "retail", "queue_needs_classification": True, "queue_control_version": 7}
+    classified = {**AI, "customer_data": {"tipo_cliente": "mayorista"}}
+    assert project_queue(AI, old, False)["queue_needs_classification"] is True
+    assert project_queue({**AI, "customer_data": {"tipo_cliente": "detal"}}, old, False)["queue_needs_classification"] is False
+    routed = project_queue(classified, old, False)
+    assert routed["attention_queue"] == "wholesale" and not routed["queue_needs_classification"]
+    assert project_queue(classified, routed, False) == routed
+    assert project_queue({**classified, "crm_control_version": 6}, old, False)["attention_queue"] == "retail"
+    assert project_queue({**classified, "crm_control_version": None}, old, False)["attention_queue"] == "retail"
+    assert project_queue({**classified, "crm_control_owner": "operator:memos"}, old, False)["attention_queue"] == "retail"
+    assert project_queue({**classified, "is_paused": True, "crm_control_phase": "human"}, old, False)["attention_queue"] == "retail"
+    manual = {**old, "queue_transferred": True}
+    assert project_queue(classified, manual, False)["queue_transferred"] is True
+    assert project_queue(classified, manual, False)["attention_queue"] == "retail"
+    returned = project_queue({**classified, "crm_control_version": 8}, {
+        **manual, "inbox_release": {"kind": "return", "control_version": 8},
+    }, False)
+    assert returned["attention_queue"] == "wholesale" and not returned["queue_transferred"]
+
+
+def test_existing_ai_queue_repairs_without_backlog_notification(notifications_settings, sessions):
+    rows = data(paused=False)
+    rows["conversation_states"][0].update(AI, customer_data={"tipo_cliente": "mayorista"})
+    worker = Synchronizer(notifications_settings, sessions, lambda _: FakeSource(rows))
+    assert worker.run("memos") == {"memos": "ok"}
+    with sessions.begin() as session:
+        crm = session.get(CRMConversation, ("memos", PHONE))
+        crm.classification = {**crm.classification, "attention_queue": "retail", "queue_routing_version": 1}
+        session.get(SourceConversation, ("memos", PHONE)).dirty = False
+    assert worker.run("memos") == {"memos": "ok"}
+    with sessions() as session:
+        crm = session.get(CRMConversation, ("memos", PHONE))
+        assert crm.bucket == "ai_active" and crm.classification["attention_queue"] == "wholesale"
+        assert session.scalars(select(NotificationEvent)).all() == []
 
 
 def test_new_wholesale_handoff_and_push_go_only_to_wholesale(notifications_settings, sessions):
