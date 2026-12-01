@@ -1,6 +1,7 @@
 """Budget and real-SDK transport checks with synthetic data only."""
 
 import threading
+from contextlib import contextmanager
 
 import httpx
 import pytest
@@ -109,6 +110,57 @@ def test_real_sdk_overload_is_retried_by_application_once_without_hidden_attempt
     assert len(observed) == len(generated) == 2
     assert clock.sleeps == [1]
     assert all(options.retry_options.attempts == 1 for options in generated)
+
+
+@pytest.mark.parametrize(("primary_status", "fallback_status", "expected_models", "terminal_status"), [
+    (504, None, ["flash", "lite"], None),
+    (503, None, ["flash", "lite"], None),
+    (503, 404, ["flash", "lite", "flash"], None),
+    (503, 403, ["flash", "lite"], 403),
+    (429, None, ["flash", "flash"], None),
+])
+def test_model_fallback_uses_existing_retries_and_meters_actual_model(
+    monkeypatch, primary_status, fallback_status, expected_models, terminal_status,
+):
+    class ProviderError(Exception):
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+    clock = Clock()
+    calls, metered = [], []
+
+    @contextmanager
+    def meter(_operation, model, index, *, trace_id):
+        metered.append((model, index, trace_id))
+        yield None
+
+    def primary(options):
+        calls.append(("flash", options.timeout, options.retry_options.attempts))
+        if len(calls) == 1:
+            clock.elapsed = 55
+            raise ProviderError(primary_status)
+        return "recovered"
+
+    def fallback(options):
+        calls.append(("lite", options.timeout, options.retry_options.attempts))
+        if fallback_status is not None:
+            raise ProviderError(fallback_status)
+        return "recovered"
+
+    monkeypatch.setattr("gemini_runtime.meter_gemini_attempt", meter)
+    if terminal_status is not None:
+        with pytest.raises(ProviderError) as error:
+            run(primary, clock=clock, model_name="flash", fallback=("lite", fallback))
+        assert error.value.status_code == terminal_status
+    else:
+        assert run(primary, clock=clock, model_name="flash", fallback=("lite", fallback)) == "recovered"
+
+    assert [model for model, _, _ in calls] == expected_models
+    assert [timeout for _, timeout, _ in calls] == [20000, 4000, 2000][:len(calls)]
+    assert all(attempts == 1 for _, _, attempts in calls)
+    assert [model for model, _, _ in metered] == expected_models
+    assert [index for _, index, _ in metered] == list(range(1, len(calls) + 1))
+    assert len({trace_id for _, _, trace_id in metered}) == 1
 
 
 def test_expired_semaphore_wait_never_calls_provider():
