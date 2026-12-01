@@ -163,9 +163,36 @@ _PAYMENT_REVIEW_WORDS = re.compile(r"\b(?:comprobante|pago|abono|transferencia|r
 _PAYMENT_VERIFY_WORDS = re.compile(r"\b(?:comprobante|verific\w*|valid\w*|confirm\w*|revis\w*|concili\w*|abono)\b")
 _INDEPENDENT_SUPPORT = re.compile(
     r"\b(?:reclam\w*|queja|reembols\w*|devolucion|fraude|estafa|duplicad\w*|cobro doble|"
-    r"pago rechazado|garantia|mal estado|wholesale|mayorista|al por mayor|maquila|distribucion|"
+    r"pago rechazado|garantia|mal estado|maquila|"
     r"(?:asesor|humano|agente)\s+por favor|(?:hablar|comunicarme|conectarme)\s+con\s+(?:un[ao]?\s+)?(?:asesor\w*|agente|persona|humano))\b"
 )
+_LEGACY_WHOLESALE_SUPPORT = re.compile(r"\b(?:wholesale|mayorista|al por mayor|distribucion)\b")
+_SELF_SERVICE_INDEPENDENT_SUPPORT = re.compile(
+    r"\b(?:marca blanca|private label|fabricacion para terceros|"
+    r"(?:quiero|necesito|solicito|solicita|pide|pasame|mandame)\s+"
+    r"(?:con\s+|(?:ayuda|atencion)\s+de\s+|que\s+(?:me\s+)?(?:atienda|contacte)\s+)?"
+    r"(?:un[ao]?\s+)?(?:asesor\w*|agente|persona|humano)|"
+    r"(?:condiciones|precios?)\s+(?:especiales|negociados)|credito|factura\s+(?:rechazada|incorrecta)|"
+    r"(?:confirmar|validar|revisar)\s+(?:el\s+|la\s+)?(?:costo|disponibilidad|precio|condicion)|"
+    r"(?:domicilio|envio)\s+(?:sin cotizar|por confirmar|no disponible)|"
+    r"(?:precio|costo|stock|disponibilidad|presentacion)\s+(?:desconocid[oa]|sin confirmar|no disponible|no registrad[oa]|no confirmad[oa]))\b"
+)
+_WHOLESALE_AMOUNT = r"\$?\d+(?:[.,]\d{3})*(?:\s+cop)?"
+_WHOLESALE_SUBTOTAL = (
+    r"(?:(?:el\s+)?(?:subtotal|monto)(?:\s+de\s+(?:los\s+)?productos)?(?:\s+del pedido)?\s+"
+    r"(?:desde|de|alcanza|supera|es de|es mayor o igual a)|"
+    r"(?:alcanza|supera|cumple con)\s+(?:el\s+)?minimo(?:\s+(?:mayorista|de compra))?\s+de)"
+    rf"\s+{_WHOLESALE_AMOUNT}(?:\s+en productos)?"
+)
+_ROUTINE_WHOLESALE_REASON = re.compile(
+    r"(?:(?:interes en|solicitud de|derivacion por|escalamiento por|el cliente quiere|el cliente solicita)\s+)?"
+    r"(?:compra empresarial|mayoristas?|(?:compra|venta|pedido|cliente|cotizacion|precios?|catalogo)\s+"
+    r"(?:mayoristas?|al por mayor))"
+    rf"(?:\s+\(?(?:que\s+|por\s+|con\s+)?(?:{_WHOLESALE_SUBTOTAL}|"
+    r"(?:cumpl(?:e|ir)(?:\s+con)?|alcanz(?:a|ar)|super(?:a|ar))\s+(?:el\s+)?minimo(?:\s+de compra)?"
+    rf"(?:\s+de\s+{_WHOLESALE_AMOUNT})?)\)?)?"
+)
+_WHOLESALE_SUBTOTAL_REASON = re.compile(_WHOLESALE_SUBTOTAL)
 _UNVERIFIED_PAYMENT_CLAIM = re.compile(
     r"\b(?:pagad[oa]|(?:pago|transferencia|abono|pedido)\s+(?:(?:ya )?(?:fue|esta|quedo|ha sido)\s+)?"
     r"(?:confirmad[oa]|verificad[oa]|aprobad[oa]|recibid[oa])|(?:confirmamos|verificamos|validamos|recibimos)"
@@ -177,6 +204,16 @@ _CHECKOUT_LABELS = {"Nombre": "nombre y apellido", "Teléfono": "teléfono de co
 
 def _payment_text(value):
     return unicodedata.normalize("NFKD", str(value or "").lower()).encode("ascii", "ignore").decode()
+
+
+def _independent_support(text: str, wholesale_self_service: bool) -> bool:
+    qualifiers = _SELF_SERVICE_INDEPENDENT_SUPPORT if wholesale_self_service else _LEGACY_WHOLESALE_SUPPORT
+    return bool(_INDEPENDENT_SUPPORT.search(text) or qualifiers.search(text))
+
+
+def _routine_wholesale_handoff(reason: str | None) -> bool:
+    normalized = re.sub(r"^b2b_high_value:\s*", "", _payment_text(reason).strip()).strip(" .")
+    return bool(_ROUTINE_WHOLESALE_REASON.fullmatch(normalized) or _WHOLESALE_SUBTOTAL_REASON.fullmatch(normalized))
 
 
 def _receipt_checkout_reply(values, known, phone):
@@ -283,6 +320,13 @@ def _bot_only_customer_response(response: str) -> str:
     if not response or human_service or transfer_promise:
         return _BOT_ONLY_FALLBACK_RESPONSE
     return response
+
+
+def _continue_wholesale_response(response: str) -> str:
+    """Keep any quotation and discard stale promises of a human transfer."""
+    parts = re.split(r"(?<=[.!?])(?=\s)|(?=\n)", str(response or ""))
+    answer = "".join(part for part in parts if _bot_only_customer_response(part) != _BOT_ONLY_FALLBACK_RESPONSE).strip()
+    return answer or "Puedo ayudarte con la cotización y seguir con tu pedido por aquí."
 
 
 def transcribe_audio_message(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
@@ -401,11 +445,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         for row in history[-5:]
     )
     payment_text = _payment_text(text)
-    independent_request = bool(_INDEPENDENT_SUPPORT.search(payment_text) or payment_text.strip(" .¿?¡!,") in {"asesor", "humano", "agente"})
     status_question = bool(_PAYMENT_STATUS_QUESTION.search(payment_text)) and (
         "?" in str(text) or bool(re.match(r"\s*(?:ya\s+)?(?:validaron|verificaron|confirmaron|recibieron|recibiste)\b", payment_text))
     )
-    receipt_only_turn = receipt_checkout and not independent_request and ("?" not in str(text) or status_question)
     if has_payment_review:
         system_instruction_with_files += (
             "\nFlujo interno de comprobantes: la revisión del posible comprobante ya se tramita en el panel. "
@@ -477,6 +519,11 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     try:
         started_at = time.perf_counter()
         policy = load_business_policy(config.BUSINESS_ID)
+        wholesale_self_service = policy.qualify_purchase_type and policy.standard_wholesale_self_service
+        independent_request = _independent_support(payment_text, wholesale_self_service) or payment_text.strip(
+            " .¿?¡!,"
+        ) in {"asesor", "humano", "agente"}
+        receipt_only_turn = receipt_checkout and not independent_request and ("?" not in str(text) or status_question)
         wholesale_minimum = policy.wholesale_minimum_cop if policy.qualify_purchase_type else None
         minimum_label = f"${wholesale_minimum:,}".replace(",", ".") if wholesale_minimum else None
         purchase_type_question = (
@@ -485,7 +532,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         )
         if (wholesale_minimum and remembered_data.get("tipo_cliente") == "mayorista"
                 and remembered_data.get("minimo_mayorista_confirmado_cop") != wholesale_minimum):
-            # A type stored under the old rule is insufficient for a new wholesale handoff.
+            # A type stored under an old minimum is insufficient to choose current pricing.
             remembered_data.pop("tipo_cliente")
             update_conversation_memory(phone, remembered_data, remembered_order)
         qualification_pending = (
@@ -564,12 +611,22 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         trigger_handoff = ai_data.get("trigger_handoff", False)
         reason = ai_data.get("handoff_reason", "Transferencia por IA")
         payment_reason = _payment_text(reason)
-        receipt_only = has_payment_review and not independent_request and not _INDEPENDENT_SUPPORT.search(payment_reason) and (
-            (_PAYMENT_REVIEW_WORDS.search(payment_reason) and _PAYMENT_VERIFY_WORDS.search(payment_reason))
-            or (receipt_checkout and payment_reason.strip() in {"", "transferencia por ia"})
+        receipt_only = (
+            has_payment_review and not independent_request
+            and not _independent_support(payment_reason, wholesale_self_service)
+            and (
+                (_PAYMENT_REVIEW_WORDS.search(payment_reason) and _PAYMENT_VERIFY_WORDS.search(payment_reason))
+                or (receipt_checkout and payment_reason.strip() in {"", "transferencia por ia"})
+            )
+        )
+        routine_wholesale_handoff = (
+            trigger_handoff and wholesale_self_service and not independent_request and _routine_wholesale_handoff(reason)
         )
         if trigger_handoff and receipt_only:
             trigger_handoff, reason, response_text = False, "", ""
+        elif routine_wholesale_handoff:
+            trigger_handoff, reason = False, ""
+            response_text = _continue_wholesale_response(response_text)
         purchase_type = ai_data.get("purchase_type") if policy.qualify_purchase_type else None
         subtotal = ai_data.get("purchase_subtotal_cop")
         meets_minimum = None
@@ -602,6 +659,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 ),
             ) if not is_image and (not wholesale_minimum or purchase_type == "mayorista") else (None, [])
         )
+        if wholesale_self_service and _routine_wholesale_handoff(deterministic_b2b_reason):
+            deterministic_b2b_reason, deterministic_b2b_files = None, []
         if deterministic_b2b_reason and handoffs_enabled:
             trigger_handoff = True
             reason = deterministic_b2b_reason
@@ -609,7 +668,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 "Gracias por contarnos sobre tu proyecto 😊 "
                 "Nuestro equipo comercial revisará contigo los detalles."
             )
-        elif meets_minimum and handoffs_enabled:
+        elif meets_minimum and handoffs_enabled and not wholesale_self_service:
             trigger_handoff = True
             reason = f"B2B_HIGH_VALUE: subtotal de productos desde {minimum_label} COP"
         presentation_reason = unregistered_presentation_reason(text, SYSTEM_INSTRUCTION) if not is_image else None
@@ -691,7 +750,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             print(f"[IA HANDOFF TRIGGERED] Razón: {reason}")
             pause_bot_for_handoff(phone, reason)
         follow_up_message = str(ai_data.get("follow_up_message") or "").strip() if "follow_up_message" in ai_data else None
-        if not handoffs_enabled and follow_up_message and _bot_only_customer_response(follow_up_message) != follow_up_message:
+        if ((not handoffs_enabled or routine_wholesale_handoff) and follow_up_message
+                and _bot_only_customer_response(follow_up_message) != follow_up_message):
             follow_up_message = ""
         try:
             follow_up_delay_minutes = max(1, min(int(ai_data.get("follow_up_delay_minutes", 120)), 10080))

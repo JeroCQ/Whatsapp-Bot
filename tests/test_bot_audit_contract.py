@@ -92,12 +92,63 @@ def test_new_catalog_request_uses_a_future_business_configured_asset(routed_bot,
     assert turn.requested_files == ["catalogo_future"]
 
 
-def test_wholesale_handoff_survives_catalog_fallback(routed_bot):
+@pytest.mark.parametrize("reason", ["", "B2B_HIGH_VALUE: subtotal de productos desde $300.000 COP", "Pedido mayorista"])
+def test_memos_wholesale_quotes_continue_without_a_handoff(routed_bot, monkeypatch, reason):
     route, pauses = routed_bot
-    turn = route("Eso es precios al por mayor", {"response": "Aquí tienes opciones", "trigger_handoff": False, "requested_files": []})
+    saved = []
+    monkeypatch.setattr(route.module, "update_conversation_memory", lambda _phone, data, _order: saved.append(dict(data)))
+    turn = route("Quiero seis bloques de mozzarella al por mayor", {
+        "response": "Seis bloques de mozzarella suman $312.000. ¿Los recoges o van a domicilio?",
+        "trigger_handoff": bool(reason), "handoff_reason": reason, "purchase_type": "mayorista",
+        "purchase_subtotal_cop": 312000, "follow_up_message": "¿Te preparo los seis bloques?",
+    })
+    assert not turn.handoff_requested
+    assert "$312.000" in turn.response
+    assert turn.follow_up_message == "¿Te preparo los seis bloques?"
+    assert pauses == []
+    assert saved[-1]["tipo_cliente"] == "mayorista"
+    assert saved[-1]["minimo_mayorista_confirmado_cop"] == 300000
+
+
+def test_memos_wholesale_preserves_a_real_advisor_handoff(routed_bot, monkeypatch):
+    route, pauses = routed_bot
+    saved = []
+    monkeypatch.setattr(route.module, "update_conversation_memory", lambda _phone, data, _order: saved.append(dict(data)))
+    turn = route("Quiero que me atienda un asesor por mi pedido mayorista de $312.000", {
+        "response": "Un asesor te ayudará con el pedido.",
+        "trigger_handoff": True, "handoff_reason": "Pedido mayorista; solicita asesor",
+        "purchase_type": "mayorista", "purchase_subtotal_cop": 312000,
+    })
     assert turn.handoff_requested
-    assert turn.handoff_reason.startswith("B2B_HIGH_VALUE:")
-    assert len(pauses) == 1
+    assert pauses == [("57300", "Pedido mayorista; solicita asesor")]
+    assert saved[-1]["tipo_cliente"] == "mayorista"
+    assert turn.follow_up_message == ""
+
+
+def test_memos_wholesale_receipt_caption_stays_in_existing_parallel_review(routed_bot, monkeypatch):
+    import payment_reviews
+    from observability import message_trace
+
+    route, pauses = routed_bot
+    module = route.module
+    monkeypatch.setattr(payment_reviews, "parallel_payment_review_enabled", lambda _config: True)
+    monkeypatch.setattr(payment_reviews, "payment_review_context", lambda *_: {
+        "status": "pending", "source_message_id": 4,
+    })
+    monkeypatch.setattr(module, "get_message_logs", lambda *a, **k: [{
+        "id": 4, "role": "user", "content": "[Imagen enviada]",
+        "metadata": {"source_event_id": "synthetic-memos-receipt"},
+    }])
+    monkeypatch.setattr(module, "_call_gemini", lambda *a: types.SimpleNamespace(text=json.dumps({
+        "response": "Ya quedó confirmado el pago.", "trigger_handoff": True,
+        "handoff_reason": "Verificar comprobante del pedido mayorista",
+        "missing_checkout_fields": [], "purchase_type": "mayorista", "purchase_subtotal_cop": 312000,
+    })))
+    with message_trace(source_event_id="synthetic-memos-receipt", photo_triage={"kind": "possible_receipt"}):
+        turn = module.process_message_logic("57300", "Comprobante del pedido mayorista", is_image=True)
+    assert not turn.handoff_requested
+    assert pauses == []
+    assert "confirmado" not in turn.response
     assert turn.follow_up_message == ""
 
 
