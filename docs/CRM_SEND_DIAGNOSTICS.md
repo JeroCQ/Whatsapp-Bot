@@ -14,4 +14,6 @@ Usa **Consultar resultado** si el estado de una orden es incierto. Esa consulta 
 
 El detalle 131070 queda en el registro del intento del bot para los rechazos que se capturen a partir de la actualización. Los intentos históricos que solo guardaron un rechazo genérico conservan ese diagnóstico en el CRM. Si sus logs contienen el código, usa la hora y el prefijo del comando para correlacionarlos.
 
+En Tanaka, un HTTP 500 de Meta como el código 131000 puede dejar un envío sin confirmación. Después de diez minutos, un intento sin ID de WhatsApp deja de bloquear la atención y conserva su resultado incierto. El mismo intento nunca se repite. Un recibo tardío de WhatsApp puede actualizar el resultado. La reparación central se instala con `supabase/central/tanaka_expired_send_gate.sql` después de las funciones de control del CRM.
+
 [Enrutamiento de WhatsApp](https://developers.facebook.com/documentation/business-messaging/whatsapp/conversation-routing/get-started/) · [Control del hilo](https://developers.facebook.com/documentation/business-messaging/whatsapp/conversation-routing/thread-control/)

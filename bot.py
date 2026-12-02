@@ -43,7 +43,7 @@ from commercial_intents import (
 from follow_up_policy import load_business_policy, parse_timestamp
 from human_support import human_handoffs_enabled
 from observability import current_trace, operational_event, update_trace
-from tanaka_checkout import FINAL_TOTAL, MONEY, RetailCheckout, validated_quote
+from tanaka_checkout import FINAL_TOTAL, MONEY, RetailCheckout, delivery_only_reply, validated_quote
 from database import (
     ensure_bot_only_state,
     get_or_create_customer_state,
@@ -579,6 +579,10 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if not is_image and policy.storefront and asks_storefront(text):
             return BotTurn(with_hours(f"Estamos en {policy.storefront}. Puedes recoger tu pedido aquí 😊"),
                            [], follow_up_message="")
+        if not is_image and config.BUSINESS_ID == "tanaka":
+            delivery_reply = delivery_only_reply(text, SYSTEM_INSTRUCTION)
+            if delivery_reply:
+                return BotTurn(with_hours(delivery_reply), [], follow_up_message="")
         catalog_request_can_be_answered_directly = not is_image and (
             not qualification_pending or opening_without_context
         )
@@ -727,7 +731,14 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             payable = FINAL_TOTAL.search(response_text) and (
                 _PAYMENT_REVIEW_WORDS.search(payment_text) or "@bold" in payment_text
             )
-            if not is_link_checkout and (checkout or payable):
+            wants_checkout = re.search(
+                r"\b(?:cuanto\s+(?:debo|tengo que)\s+(?:pagar|transferir)|"
+                r"total\s+(?:de\s+)?(?:mi|el)\s+pedido|pago\s+por\s+transferencia|voy\s+a\s+transferir)\b",
+                _payment_text(text),
+            )
+            if not is_link_checkout and (payable or (checkout and (
+                wants_checkout or _PAYMENT_REVIEW_WORDS.search(payment_text) or "@bold" in payment_text
+            ))):
                 customer_text = "\n".join(
                     str(row.get("content") or "") for row in history[-20:] if row.get("role") == "user"
                 ) + "\n" + text

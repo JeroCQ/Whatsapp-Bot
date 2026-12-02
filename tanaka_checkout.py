@@ -23,6 +23,10 @@ class RetailCheckout(BaseModel):
 
 FINAL_TOTAL = re.compile(r"\b(?:subtotal|total(?:es)?|a pagar)\b[^$\n]{0,45}\$\s*\d", re.I)
 MONEY = re.compile(r"\$\s*\d|\b\d[\d.]*\s*COP\b", re.I)
+_DELIVERY_QUESTION = re.compile(
+    r"(?:(?:hola|buenas)[, ]+)?(?:que|cuanto)\s+(?:vale|cuesta|sale)\s+(?:el\s+)?(?:domicilio|envio)"
+    r"(?:\s+(?:a|en|para|hasta)\s+([a-z0-9 .-]{2,55}))?"
+)
 
 
 def _normalize(value):
@@ -31,6 +35,29 @@ def _normalize(value):
 
 def _cop(value):
     return f"${value:,}".replace(",", ".")
+
+
+def _delivery_rates(instruction):
+    shipping = instruction.partition("**Valor del domicilio en Cali:**")[2].split("\n\n", 1)[0]
+    return dict(re.findall(r"\* \*\*([^*\n]+):\*\* \$([\d.]+)", shipping))
+
+
+def delivery_only_reply(text, instruction):
+    """Give the shipping tariff independently of a cart or payment."""
+    question = _DELIVERY_QUESTION.fullmatch(_normalize(text).strip(" ¿?¡!.,"))
+    if not question:
+        return ""
+    rates = _delivery_rates(instruction)
+    zone = (question[1] or "").strip()
+    city_rate = rates.get("Cali ciudad")
+    if zone == "ciudad melendez" and city_rate:
+        return f"La tarifa general de Cali es ${city_rate}. ¿Me confirmas el conjunto o sector de la dirección en Ciudad Meléndez para decirte si aplica?"
+    if zone in {"cali", "santiago de cali"} and city_rate:
+        return f"El domicilio en Cali ciudad vale ${city_rate}. ¿En qué barrio sería?"
+    for name, rate in rates.items():
+        if zone and zone in re.split(r" / | y ", _normalize(name)):
+            return f"El domicilio para esa zona vale ${rate} COP."
+    return "¿En qué ciudad y barrio necesitas el domicilio?" if not zone else ""
 
 
 def validated_quote(draft, instruction, customer_text, now):
@@ -44,8 +71,7 @@ def validated_quote(draft, instruction, customer_text, now):
         instruction.split("### Maquila por mayor", 1)[0],
         re.M,
     )}
-    shipping_start = instruction.partition("**Valor del domicilio en Cali:**")[2]
-    rates = dict(re.findall(r"\* \*\*([^*\n]+):\*\* \$([\d.]+)", shipping_start.split("\n\n", 1)[0]))
+    rates = _delivery_rates(instruction)
     delivery = 0 if checkout.destination == "Recogida" else rates.get(checkout.destination)
     if delivery is None:
         return None

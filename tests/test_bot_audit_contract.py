@@ -133,6 +133,16 @@ def test_tanaka_withholds_unchecked_transfer_total(routed_bot):
     assert turn.handoff_requested and len(pauses) == 1
 
 
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_delivery_question_does_not_start_checkout(routed_bot, monkeypatch):
+    route, pauses = routed_bot
+    monkeypatch.setattr(route.module, "_call_gemini", lambda *args: pytest.fail("A direct delivery question needs no quote"))
+    turn = route.module.process_message_logic("57300", "Que vale el domicilio à ciudad Melendez")
+    assert "tarifa general de Cali es $9.000" in turn.response
+    assert "confirmas el conjunto" in turn.response
+    assert not turn.handoff_requested and not pauses
+
+
 def test_new_catalog_request_uses_a_future_business_configured_asset(routed_bot, monkeypatch):
     from file_catalog import PresavedFile
 
