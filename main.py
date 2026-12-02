@@ -693,6 +693,7 @@ def upload_public_url_to_meta_media(file_url: str, filename: str, fallback_mime_
 
 def send_presaved_file(to_number: str, file_id: str, *, raise_on_failure: bool = False):
     """Send one allow-listed file selected by Gemini from the configured catalog."""
+    update_trace(provider_message_id="")
     item = FILE_CATALOG.get(file_id)
     if not item:
         print(f"[FILE CATALOG] Ignoring unknown file id requested by AI: {file_id}")
@@ -776,6 +777,34 @@ def deliver_presaved_file(to_number: str, file_id: str) -> tuple[bool, str | Non
         )
         traceback.print_exc()
         return False, f"{file_id}: {type(exc).__name__}: {technical}"
+
+
+def share_portfolio_fallback(phone: str, failed_files: list[str]) -> bool:
+    """Offer a verified public catalog link when WhatsApp could not attach a photo."""
+    policy = load_business_policy(config.BUSINESS_ID)
+    if not policy.photo_portfolio_pdf_fallback:
+        return False
+    try:
+        single_photo = failed_files[0] if len(failed_files) == 1 else ""
+        asset = current_catalog_for_whatsapp(single_photo) if single_photo in FILE_CATALOG else None
+        if asset and asset[2] == "image":
+            text = f"Puedes abrir la ficha que faltó aquí 😊\n{asset[0]}"
+        else:
+            primary = policy.primary_catalog_id
+            asset = current_catalog_for_whatsapp(primary) if primary in FILE_CATALOG else None
+            if not asset or asset[2] != "document":
+                return False
+            text = f"Aquí puedes consultar el portafolio completo 😊\n{asset[0]}"
+        if not send_whatsapp_message(phone, text):
+            return False
+        save_message_log(phone, "model", text)
+        operational_event("CATALOG_LINK_FALLBACK", phone=phone, stage="CATALOG",
+                          reason="attachment_unavailable", result="accepted")
+        return True
+    except Exception as error:
+        operational_event("CATALOG_LINK_FALLBACK", phone=phone, stage="CATALOG",
+                          reason=type(error).__name__, result="unavailable")
+        return False
 
 
 def upload_chatwoot_attachment_to_meta(attachment_url: str, fallback_mime_type: str = "application/octet-stream", filename: str = "archivo", *, attachment_created_at=None) -> str:
@@ -1755,7 +1784,8 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                 "system",
                 f"ERROR enviando archivos: {', '.join(failed_files)}. Detalle técnico: {technical_summary}",
             )
-        if failed_files and not getattr(ai_turn, "catalog_support_only", False):
+        shared_fallback = bool(failed_files and is_photo_portfolio and share_portfolio_fallback(sender_phone, failed_files))
+        if failed_files and not shared_fallback and not getattr(ai_turn, "catalog_support_only", False):
             reason = (
                 "No se pudo entregar el catálogo solicitado. "
                 f"Archivos afectados: {', '.join(failed_files)}. Un asesor debe enviarlo manualmente."

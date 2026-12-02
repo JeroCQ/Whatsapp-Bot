@@ -264,6 +264,24 @@ def test_authenticated_manual_handoff_creates_chatwoot_conversation(monkeypatch)
     assert response.json() == {"ok": True, "status": "created", "conversation_id": 456}
 
 
+def test_photo_portfolio_shares_only_the_missing_photo_link_or_complete_pdf(monkeypatch):
+    missing = "catalogo_arepas_1"
+    primary = "catalogo_tanaka"
+    png = "https://example.test/catalogo_arepas_1.png"
+    pdf = "https://example.test/catalogo_tanaka.pdf"
+    monkeypatch.setattr(main.config, "BUSINESS_ID", "tanaka")
+    monkeypatch.setattr(main, "FILE_CATALOG", {missing: object(), primary: object()})
+    assets = {missing: (png, "image/png", "image", "png"), primary: (pdf, "application/pdf", "document", "pdf")}
+    monkeypatch.setattr(main, "current_catalog_for_whatsapp", assets.get)
+    sent = []
+    monkeypatch.setattr(main, "send_whatsapp_message", lambda phone, text: sent.append(text) or True)
+    monkeypatch.setattr(main, "save_message_log", lambda *args: None)
+    assert main.share_portfolio_fallback("57300", [missing])
+    assert png in sent[0] and pdf not in sent[0]
+    assert main.share_portfolio_fallback("57300", [missing, "catalogo_postres"])
+    assert pdf in sent[1] and len(sent) == 2
+
+
 def test_bulk_catalog_recovery_requires_explicit_confirmation():
     with pytest.raises(ValueError):
         main.BulkCatalogRecoveryRequest(

@@ -16,4 +16,6 @@ El detalle 131070 queda en el registro del intento del bot para los rechazos que
 
 En Tanaka, un HTTP 500 de Meta como el código 131000 puede dejar un envío sin confirmación. Después de diez minutos, un intento sin ID de WhatsApp deja de bloquear la atención y conserva su resultado incierto. El mismo intento nunca se repite. Un recibo tardío de WhatsApp puede actualizar el resultado. La reparación central se instala con `supabase/central/tanaka_expired_send_gate.sql` después de las funciones de control del CRM.
 
+Durante el envío del portafolio fotográfico, un rechazo del adjunto puede dejar algunas fichas pendientes. El bot comparte un enlace público verificado a la ficha faltante, o el PDF completo cuando faltan varias. Si WhatsApp tampoco acepta el enlace, el caso pasa a atención humana. Cuando un archivo se queda en **Preparando archivo**, Chatty aún está cargando el adjunto y ese estado no confirma un envío a WhatsApp.
+
 [Enrutamiento de WhatsApp](https://developers.facebook.com/documentation/business-messaging/whatsapp/conversation-routing/get-started/) · [Control del hilo](https://developers.facebook.com/documentation/business-messaging/whatsapp/conversation-routing/thread-control/)
