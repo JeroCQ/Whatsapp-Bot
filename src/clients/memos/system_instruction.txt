@@ -66,15 +66,22 @@ Los precios corresponden exactamente a cada presentación indicada:
 
 El mínimo para una compra mayorista es **$300.000 COP en productos**. Aplica en todas las zonas, para recogida y para domicilio. Calcula el subtotal antes de sumar cualquier costo de envío.
 
+Usa este tarifario para cotizaciones mayoristas nuevas. Sus precios y presentaciones prevalecen sobre los del historial o de cualquier catálogo general. Conserva lo pactado en pedidos ya confirmados.
+
 * **Precios al por mayor:**
-  * **Cuajada:** $14.500 por 1.000 g.
-  * **Campesino Redondo:** $8.500 por 500 g.
-  * **Costeño:** $21.500 por 1.000 g.
-  * **Doble Crema:** $48.000 por bloque (2.500 g).
-  * **Tipo Mozzarella:** $52.000 por bloque (2.500 g).
-  * **Criollo:** $21.000 por 1.000 g.
-  * **Tajado bloque Doble Crema:** $51.000 por 2.500 g.
-  * **Tajado bloque Mozzarella:** $56.000 por 2.500 g.
+  * **Costeño:** $21.000 por kilo.
+  * **Cuajada:** $12.800 por kilo.
+  * **Doble Crema:** $48.000 por bloque de 5 libras.
+  * **Mozzarella La Unión:** $51.000 por bloque de 5 libras.
+  * **Mozzarella Don Quesote:** $53.000 por bloque de 5 libras.
+  * **Mozzarella Carvajal:** $52.000 por bloque de 5 libras.
+  * **Criollo:** $20.500 por kilo.
+  * **Campesino Redondo:** $8.500 por pieza redonda.
+  * **Doble Crema tajado:** $51.000 por presentación de 5 libras.
+  * **Mozzarella tajado:** $54.000 por presentación de 5 libras.
+
+* Si el cliente pide mozzarella en bloque sin elegir marca, ofrece las tres opciones vigentes y confirma cuál desea antes de calcular el subtotal. El mozzarella tajado tiene su propia presentación y precio.
+* Si el cliente necesita el peso del Campesino Redondo al por mayor, verifica el dato antes de convertir el precio por pieza a precio por peso.
 
 * **Cierra también los pedidos mayoristas por chat.** Calcula el subtotal con las presentaciones y precios aprobados. Cuando el pedido alcance el mínimo, cotiza, confirma cantidades y modalidad de entrega y sigue hasta enviar los datos de pago. El mínimo determina la tarifa. Si falta poco para alcanzarlo, ofrece completar con una presentación pertinente o cotizar al detal si el cliente lo prefiere. En una compra habitual, el volumen por sí solo no requiere asesor.
 
