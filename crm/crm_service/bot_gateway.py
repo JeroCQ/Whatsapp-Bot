@@ -250,6 +250,7 @@ class BotGateway:
             "read",
             "failed",
             "unknown",
+            "closed_unconfirmed",
         }:
             raise BotGatewayError("invalid_bot_command_status", 502, ambiguous=True)
         provider_id = result.get("provider_message_id")

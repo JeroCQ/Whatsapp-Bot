@@ -82,6 +82,7 @@ class CommandCoordinator:
             if recovery and (
                 (row.status == "read" and result["status"] in {"accepted", "delivered"})
                 or (row.status == "delivered" and result["status"] == "accepted")
+                or (row.status in {"accepted", "delivered", "read", "failed"} and result["status"] == "closed_unconfirmed")
             ):
                 return row.response, row.http_status
             if row.response == result and row.http_status == http_status:
