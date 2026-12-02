@@ -43,6 +43,7 @@ from commercial_intents import (
 from follow_up_policy import load_business_policy, parse_timestamp
 from human_support import human_handoffs_enabled
 from observability import current_trace, operational_event, update_trace
+from tanaka_checkout import FINAL_TOTAL, MONEY, RetailCheckout, validated_quote
 from database import (
     ensure_bot_only_state,
     get_or_create_customer_state,
@@ -149,6 +150,10 @@ class QualifiedPurchaseResponse(BotResponse):
     purchase_subtotal_cop: int | None = Field(
         default=None, description="Subtotal conocido del pedido actual en COP, sin domicilio."
     )
+
+
+class TanakaCheckoutResponse(BotResponse):
+    checkout: RetailCheckout | None = None
 
 
 class ReceiptCheckoutResponse(QualifiedPurchaseResponse):
@@ -626,6 +631,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                     system_instruction=system_instruction_with_files,
                     response_mime_type="application/json",
                     response_schema=(ReceiptCheckoutResponse if receipt_only_turn else
+                                     TanakaCheckoutResponse if config.BUSINESS_ID == "tanaka" else
                                      QualifiedPurchaseResponse if policy.qualify_purchase_type else BotResponse),
                     temperature=0.1, # Bajamos un poco más la temperatura para máxima adherencia a las reglas
                 ),
@@ -712,6 +718,29 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             return BotTurn(reply, [], follow_up_message="")
         elif has_payment_review and _UNVERIFIED_PAYMENT_CLAIM.search(_payment_text(response_text)):
             response_text = "¿En qué más te puedo ayudar?" if not trigger_handoff else "Tu consulta necesita revisión del equipo."
+
+        if (config.BUSINESS_ID == "tanaka" and not has_payment_review and not presentation_reason
+                and not deterministic_b2b_reason and not independent_request and not preapproved_retail_reply):
+            checkout = ai_data.get("checkout")
+            payment_text = _payment_text(response_text)
+            is_link_checkout = bool(re.search(r"\b(?:enlace|link)\s+de\s+pago\b|\bpag\w*\s+por\s+link\b", payment_text))
+            payable = FINAL_TOTAL.search(response_text) and (
+                _PAYMENT_REVIEW_WORDS.search(payment_text) or "@bold" in payment_text
+            )
+            if not is_link_checkout and (checkout or payable):
+                customer_text = "\n".join(
+                    str(row.get("content") or "") for row in history[-20:] if row.get("role") == "user"
+                ) + "\n" + text
+                quote = validated_quote(checkout, SYSTEM_INSTRUCTION, customer_text, colombia_now)
+                if quote:
+                    response_text = quote + ("\n\n" + response_text if response_text and not MONEY.search(response_text) else "")
+                else:
+                    operational_event("ORDER_QUOTE_REVIEW_REQUIRED", phone=phone, stage="CHECKOUT",
+                                      reason="missing_tariff_or_customer_order_evidence", result="total_withheld")
+                    response_text = "Necesito confirmar el desglose antes de darte el importe para pagar."
+                    trigger_handoff = handoffs_enabled
+                    reason = "Validar productos y total del pedido antes de solicitar el pago."
+                    ai_data["follow_up_message"] = ""
 
         # A greeting by itself can never satisfy a handoff rule. Keep this deterministic
         # so a model classification error cannot pause a newly resolved conversation.

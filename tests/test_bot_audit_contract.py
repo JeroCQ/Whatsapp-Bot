@@ -121,6 +121,18 @@ def test_no_attachment_claim_remains_when_an_incidental_file_is_not_sent(routed_
     assert "Te comparto" not in turn.response and "$10.000" in turn.response
 
 
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_withholds_unchecked_transfer_total(routed_bot):
+    route, pauses = routed_bot
+    turn = route("Llevo un yogur de frutos rojos y una arepa de yuca. Pago por transferencia.", {
+        "response": "El total de tu compra es $56.500. Por favor envía el comprobante de transferencia.",
+        "requested_files": [],
+        "trigger_handoff": False,
+    })
+    assert "$56.500" not in turn.response and "confirmar el desglose" in turn.response
+    assert turn.handoff_requested and len(pauses) == 1
+
+
 def test_new_catalog_request_uses_a_future_business_configured_asset(routed_bot, monkeypatch):
     from file_catalog import PresavedFile
 
