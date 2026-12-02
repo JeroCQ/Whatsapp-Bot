@@ -2,7 +2,7 @@
 
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
 from crm_service.classification import EPOCH, timestamp
@@ -50,10 +50,20 @@ def find_question(session, business, phone, provider_id):
         SourceMessage.business_id == business,
         SourceMessage.phone_number == phone,
         SourceMessage.provider_message_id == provider_id,
-        SourceMessage.role == "asesor",
+        or_(SourceMessage.role == "asesor", and_(
+            SourceMessage.role == "model",
+            SourceMessage.message_metadata["source"].as_string() == "follow_up",
+            SourceMessage.message_metadata["follow_up_action"].as_string() == "promotion_question",
+        )),
         SourceMessage.content == QUESTION,
         SourceMessage.delivery_status.in_(("accepted", "delivered", "read")),
     ).limit(1))
+
+
+def matches_question(event, question):
+    return (question is not None
+            and (question.role != "model" or question.message_metadata.get("channel_id") == event.sender_id)
+            and timestamp(question.created_at) <= event.event_at + timedelta(minutes=1))
 
 
 def resolve_event(session, event):
@@ -65,7 +75,7 @@ def resolve_event(session, event):
     question = None
     if event.question_id:
         question = find_question(session, event.business_id, event.phone_number, event.question_id)
-        if question is None or timestamp(question.created_at) > event.event_at + timedelta(minutes=1):
+        if not matches_question(event, question):
             return
     apply_event(session, event, question)
 
@@ -103,7 +113,7 @@ def project_permission_message(session, message):
         return
 
     if not message.provider_message_id or not (
-        message.role == "asesor" and message.content == QUESTION or message.is_delivery_event
+        message.role in {"asesor", "model"} and message.content == QUESTION or message.is_delivery_event
     ):
         return
     question = find_question(session, message.business_id, message.phone_number, message.provider_message_id)
@@ -115,5 +125,5 @@ def project_permission_message(session, message):
         PromotionPermissionEvent.question_id == message.provider_message_id,
         PromotionPermissionEvent.validated.is_(False),
     ).order_by(PromotionPermissionEvent.event_at, PromotionPermissionEvent.inbound_id)):
-        if timestamp(question.created_at) <= event.event_at + timedelta(minutes=1):
+        if matches_question(event, question):
             apply_event(session, event, question)

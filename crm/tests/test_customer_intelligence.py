@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import func, select
 
 from crm_service.bot_commands import CommandCoordinator
@@ -29,9 +30,13 @@ def reply(source_id, answer, *, question="wamid.question", minutes=0):
     }, at)
 
 
-def test_permission_matches_its_question_across_delayed_sync_and_isolated_businesses(settings, sessions):
+@pytest.mark.parametrize("role, provenance", [
+    ("asesor", {"source": "human"}),
+    ("model", {"source": "follow_up", "follow_up_action": "promotion_question", "channel_id": SENDER}),
+])
+def test_permission_matches_its_question_across_delayed_sync_and_isolated_businesses(settings, sessions, role, provenance):
     sync = Synchronizer(settings, sessions)
-    outbound = message(1, "asesor", QUESTION, {"source": "human", "delivery_status": "accepted",
+    outbound = message(1, role, QUESTION, {**provenance, "delivery_status": "accepted",
                                               "provider_message_id": "wamid.question"}, AT - timedelta(minutes=1))
     with sessions.begin() as session:
         sync.upsert_message(session, "tanaka", reply(2, "granted"))
