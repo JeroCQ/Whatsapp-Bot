@@ -6,8 +6,9 @@ import pytest
 from sqlalchemy import func, select
 
 from crm_service.bot_commands import CommandCoordinator
+from crm_service.commercial import customer_metrics, project
 from crm_service.customer_analysis import consume_analysis, latest_analysis
-from crm_service.models import BotCommand, CRMConversation, CustomerAnalysis, PromotionPermission, PromotionPermissionEvent, SourceConversation
+from crm_service.models import BotCommand, CommercialEvent, CRMConversation, CustomerAnalysis, PromotionPermission, PromotionPermissionEvent, SourceConversation, SourceMessage
 from crm_service.promotion_permissions import QUESTION, VERSION
 from crm_service.sync import Synchronizer
 
@@ -67,6 +68,30 @@ def test_no_is_distinct_from_no_response(settings, sessions):
         sync.upsert_message(session, "memos", reply(2, "denied"))
     with sessions.begin() as session:
         assert session.get(PromotionPermission, ("memos", SENDER, PHONE)).status == "denied"
+
+
+def test_tanaka_confirmations_count_distinct_orders_without_counting_payment(settings, sessions):
+    sync = Synchronizer(settings, sessions)
+    with sessions.begin() as session:
+        def observe(source_id, role, content, *, business="tanaka", status="accepted"):
+            metadata = {"delivery_status": status, "provider_message_id": f"wamid.{source_id}"}
+            sync.upsert_message(session, business, message(source_id, role, content, metadata))
+            project(session, session.get(SourceMessage, (business, source_id)))
+
+        observe(1, "asesor", "Tu pedido quedó confirmado ✅")
+        observe(2, "asesor", "Confirmo tu pedido.")
+        observe(3, "asesor", "Tu pedido fue entregado.")
+        observe(4, "asesor", "Confirmo tu pedido.")
+        observe(5, "user", "Quiero hacer otro pedido")
+        observe(6, "asesor", "Confirmo tu nuevo pedido.")
+        observe(7, "asesor", "Tu pedido quedó confirmado.", status="failed")
+        observe(8, "model", "Tu pedido quedó confirmado.")
+        observe(9, "asesor", "Tu pedido quedó confirmado.", business="velvet")
+        confirmed = session.execute(select(CommercialEvent.source_id, CommercialEvent.order_id).where(
+            CommercialEvent.kind == "confirmed").order_by(CommercialEvent.source_id)).all()
+        assert confirmed == [(1, 1), (2, 1), (6, 5)]
+        metrics = customer_metrics(session, "tanaka", PHONE)
+        assert (metrics["confirmed_orders"], metrics["paid_orders"], metrics["completed_orders"]) == (2, 0, 1)
 
 
 def test_only_a_confirmed_return_enqueues_one_job(sessions):

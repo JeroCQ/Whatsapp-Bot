@@ -24,6 +24,11 @@ ORDER_INTENT = re.compile(r"\b(?:quiero pedir|quiero comprar|voy a comprar|me ll
 INQUIRY = re.compile(r"[?¿]|\b(?:precio|cuanto|tienen|manejan|interesa|quiero|cotiza\w*|quisiera|busco)\b")
 ACCEPT = re.compile(PREFIX + r"(?:confirmo (?:el|mi) pedido|(?:si[, ]+)?(?:enviamelo|enviamelos|hagamos el pedido)|(?:listo[, ]+)?(?:lo llevo|los llevo|lo compro)|acepto (?:el pedido|la cotizacion))\b")
 DECLINE = re.compile(PREFIX + r"(?:no voy a comprar|no hare el pedido|ya no quiero (?:el|mi) pedido|no acepto la cotizacion|no quiero hacer el pedido)\b")
+TANAKA_CONFIRMATION = re.compile(
+    PREFIX + r"(?:(?:tu|el) (?:nuevo )?pedido (?:ya )?(?:quedo|esta|fue) confirmado|"
+    r"(?:te )?confirm(?:o|amos) (?:tu|el) (?:nuevo )?pedido)(?=\s*(?:[.!:\n✅]|$))"
+)
+TANAKA_NEW_INTENT = re.compile(r"\b(?:quiero|deseo|voy a) (?:hacer|realizar) (?:otro|(?:un )?nuevo) pedido\b")
 ADVISOR_EVENTS = {
     "paid": re.compile(PREFIX + r"(?:(?:tu|el) )?(?:pago (?:(?:fue|esta) )?(?:confirmado|verificado|validado|recibido)|(?:confirmamos|verificamos|validamos|recibimos) (?:tu|el) pago)\b"),
     "completed": re.compile(PREFIX + r"(?:(?:tu|el) )?pedido (?:ya )?(?:entregado|recogido|fue entregado|fue recogido)\b"),
@@ -71,7 +76,7 @@ def facts(row):
             return [("declined", None, {})]
         if ACCEPT.search(cleaned):
             return [("accepted", None, products)]
-        if ORDER_INTENT.search(cleaned):
+        if ORDER_INTENT.search(cleaned) or (row.business_id == "tanaka" and TANAKA_NEW_INTENT.search(cleaned)):
             return [("intent", None, products)]
         if products and INQUIRY.search(cleaned):
             return [("interest", None, products)]
@@ -83,6 +88,9 @@ def facts(row):
                 # confirmation. A quote elsewhere in the message is not spend.
                 amount = re.match(r"[ :]*(?:por |de )?" + MONEY, cleaned[matched.end():])
                 return [(kind, worth(amount), products)]
+        if (row.business_id == "tanaka" and (row.provider_message_id or "").startswith("wamid.")
+                and TANAKA_CONFIRMATION.match(cleaned)):
+            return [("confirmed", None, products)]
     if row.role == "model" or (row.role == "asesor" and row.delivery_status in {"accepted", "sent", "delivered", "read"}):
         quote = QUOTE.search(cleaned)
         if quote or SUBTOTAL.search(cleaned):
@@ -101,8 +109,10 @@ def project(session, row):
     crm = session.get(CRMConversation, (row.business_id, row.phone_number))
     queue = (crm.classification or {}).get("attention_queue", "retail") if crm and row.business_id == "memos" else None
     for kind, amount, items in observed:
-        active = previous and previous.kind not in TERMINAL and (row.created_at - previous.occurred_at <= timedelta(days=7)
-                 or previous.kind in {"accepted", "paid"})
+        active = previous and previous.kind not in TERMINAL and (
+            row.created_at - previous.occurred_at <= timedelta(days=7)
+            or previous.kind in {"accepted", "paid"} or (previous.kind == "confirmed" and kind != "intent")
+        )
         order = previous.order_id if active else None
         if kind == "intent" and CHANGE.search(folded(row.content)):
             order = None
@@ -112,6 +122,10 @@ def project(session, row):
             # A bare acceptance has to refer to an identifiable product/order.
             if kind == "accepted" and not items:
                 continue
+            order = row.source_id
+        if kind == "confirmed" and order is None:
+            if previous and previous.kind in TERMINAL:
+                continue  # A repeat does not reopen a finished order.
             order = row.source_id
         if kind in {"paid", "completed", "cancelled", "declined", "refunded"}:
             if kind == "refunded" and previous and previous.kind in {"paid", "completed"}:
@@ -205,7 +219,7 @@ def report_sales(session, business, start, end, queue=None, sender_id="", permis
                 counts["cohort_lost"] += 1
             else:
                 counts["cohort_unresolved"] += 1
-        if current.kind not in TERMINAL | {"accepted", "paid"}:
+        if current.kind not in TERMINAL | {"accepted", "confirmed", "paid"}:
             cutoff = min(end, now())
             stale = cutoff - current.occurred_at >= timedelta(days=7)
             counts["inactive" if stale else "unresolved"] += 1
@@ -250,12 +264,13 @@ def report_sales(session, business, start, end, queue=None, sender_id="", permis
 def customer_metrics(session, business, phone):
     scope = (CommercialEvent.business_id == business, CommercialEvent.phone_number == phone)
     events = session.execute(select(CommercialEvent.order_id, CommercialEvent.kind, func.max(CommercialEvent.amount_cop))
-                             .where(*scope, CommercialEvent.kind.in_(("paid", "completed", "refunded")))
+                             .where(*scope, CommercialEvent.kind.in_(("confirmed", "paid", "completed", "refunded")))
                              .group_by(CommercialEvent.order_id, CommercialEvent.kind)).all()
     paid = [amount for _, kind, amount in events if kind == "paid"]
     refunded = [amount for _, kind, amount in events if kind == "refunded"]
     known_amounts = [amount for amount in paid if amount is not None]
     return {"paid_orders": len(paid), "completed_orders": sum(kind == "completed" for _, kind, _ in events),
+            **({"confirmed_orders": sum(kind == "confirmed" for _, kind, _ in events)} if business == "tanaka" else {}),
             "paid_with_amount": len(known_amounts),
             "net_spend_cop": sum(known_amounts) - sum(amount for amount in refunded if amount is not None)
             if known_amounts else None}
