@@ -7,7 +7,7 @@ import re
 from black_week import CAMPAIGN_SOURCE, END, START, VERSION, message_id
 from commercial_intents import _normal, b2b_reason, follow_up_suppression_reason
 from config import config
-from customer_insights import recorded_order_count
+from customer_insights import recorded_order_count, tanaka_confirmed_purchase_count
 from database import promotion_permission_status, promotion_question_available, supabase
 from follow_up_policy import parse_timestamp
 from payment_reviews import SEPARATE_ORDER, payment_review_context
@@ -90,8 +90,12 @@ def _repeat_with_checkout(phone, data, reference):
     if not (data.get("Nombre") and (data.get("Dirección") or data.get("Documento"))):
         return False
     try:
+        cutoff = (reference - _HOURS).isoformat()
+        confirmed = tanaka_confirmed_purchase_count(supabase, phone, cutoff)
+        if confirmed is not None:
+            return confirmed > 0
         rows = supabase.table("customers").select("id").eq("phone_number", phone).limit(1).execute().data
-        return bool(rows and (recorded_order_count(supabase, rows[0], (reference - _HOURS).isoformat()) or 0))
+        return bool(rows and (recorded_order_count(supabase, rows[0], cutoff) or 0))
     except Exception:
         # Storage uncertainty should lead to a restrained purchase close.
         return True

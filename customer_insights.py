@@ -8,6 +8,7 @@ from typing import Literal
 from postgrest.exceptions import APIError
 from pydantic import BaseModel, Field
 
+from config import config
 from conversation_summary import merge_customer_facts, redact_checkout_text, supplied_customer_facts
 from processing_lock import phone_lock
 
@@ -70,6 +71,21 @@ def recorded_order_count(storage, customer, cutoff):
     return result.count if type(result.count) is int and result.count >= 0 else None
 
 
+def tanaka_confirmed_purchase_count(storage, phone, cutoff):
+    """Read the central ledger when present, keeping isolated installs compatible."""
+    if config.BUSINESS_ID != "tanaka":
+        return None
+    try:
+        count = storage.rpc("chatty_tanaka_confirmed_purchase_count", {
+            "p_phone": phone, "p_cutoff": cutoff,
+        }).execute().data
+    except APIError as error:
+        if error.code in {"PGRST202", "42883"}:
+            return None
+        raise
+    return count if type(count) is int and count >= 0 else None
+
+
 def analyze_return(storage, phone, cutoff, generate, after_id=0, *, mode="return"):
     state_fields = "customer_data,order_summary,crm_control_version,crm_control_phase"
     initial_rows = storage.table("conversation_states").select(state_fields).eq("phone_number", phone).limit(1).execute().data
@@ -79,7 +95,10 @@ def analyze_return(storage, phone, cutoff, generate, after_id=0, *, mode="return
         return {"checkpoint": after_id, "messages_analyzed": 0}
     customers = storage.table("customers").select("id,created_at").eq("phone_number", phone).limit(1).execute().data
     customer = customers[0] if customers else {}
-    count = recorded_order_count(storage, customer, cutoff) if mode == "return" else None
+    central_count = tanaka_confirmed_purchase_count(storage, phone, cutoff) if mode == "return" else None
+    count = central_count
+    if count is None and mode == "return":
+        count = recorded_order_count(storage, customer, cutoff)
     facts = ConversationFacts(summary="")
     evidence_ids = set()
     last_id, message_count, chunk_size = after_id, 0, 0
@@ -152,7 +171,7 @@ def analyze_return(storage, phone, cutoff, generate, after_id=0, *, mode="return
         "next_steps": [redact_checkout_text(value)[:120] for value in facts.next_steps],
         "labels": labels,
         "confirmed_order_count": count,
-        "order_count_source": "orders" if count is not None else None,
+        "order_count_source": "crm_commercial_events" if central_count is not None else "orders" if count is not None else None,
         "messages_analyzed": message_count,
         "checkpoint": last_id,
         "evidence": proof,

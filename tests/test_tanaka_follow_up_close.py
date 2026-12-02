@@ -57,3 +57,19 @@ def test_tanaka_close_uses_live_offer_or_catalog_and_verified_purchase(closer, m
     assert action == "post_purchase_suggestion" and "brownie" in message
     monkeypatch.setattr(closer, "_repeat_with_checkout", lambda *_: True)
     assert closer.choose_tanaka_close("57300", {}, [*logs, paid], reference=reference, now=now)[0] == "thanks"
+
+
+def test_purchase_count_uses_tanaka_ledger_with_contact_and_cutoff(closer, monkeypatch):
+    from types import SimpleNamespace
+
+    cutoff = "2026-12-02T12:00:00+00:00"
+
+    def rpc(name, parameters):
+        assert name == "chatty_tanaka_confirmed_purchase_count"
+        assert parameters == {"p_phone": "test-contact", "p_cutoff": cutoff}
+        return SimpleNamespace(execute=lambda: SimpleNamespace(data=2))
+
+    storage = SimpleNamespace(rpc=rpc)
+    assert closer.tanaka_confirmed_purchase_count(storage, "test-contact", cutoff) == 2
+    monkeypatch.setattr(closer.config, "BUSINESS_ID", "velvet")
+    assert closer.tanaka_confirmed_purchase_count(None, "test-contact", cutoff) is None
