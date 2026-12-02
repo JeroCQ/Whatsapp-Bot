@@ -136,6 +136,20 @@ _TANAKA_DISCOVERY_FOLLOW_UP = (
     "Si todavía estás mirando opciones, con gusto te ayudo a elegir. 😊",
     "¿Se te antoja algo dulce listo para comer o prefieres ideas para un desayuno rápido?",
 )
+_TANAKA_AREPA_FOLLOW_UP = "Para acompañar los FitBonos, ¿te provoca más una arepa de yuca o de plátano maduro? 😊"
+_TANAKA_PAYMENT_PENDING = re.compile(
+    r"\b(?:tu total es|total (?:del pedido|a pagar|de tu compra)|total\s*:\s*\$|"
+    r"como (?:deseas|quieres|prefieres) pagar|"
+    r"(?:envia\w*|comparte\w*|manda\w*|adjunta\w*|falta|pendiente de)\s+(?:(?:el|tu|de)\s+)?"
+    r"(?:comprobante|pago|transferencia))\b"
+)
+_TANAKA_CHECKOUT_DETAIL = re.compile(
+    r"\b(?:en que (?:barrio|ciudad)|cual es (?:tu|la) (?:direccion|barrio)|"
+    r"(?:confirma\w*|comparte\w*|envia\w*|falta)\s+"
+    r"(?:(?:tu|el|la|los datos de)\s+)?(?:barrio|direccion|documento|cedula|correo|telefono|"
+    r"nombre completo|datos de (?:entrega|facturacion))|"
+    r"(?:prefieres|eliges)\s+(?:domicilio|recogida)|domicilio o recogida)\b"
+)
 TANAKA_CONTEXTUAL_CLOSE_MINUTES = 235
 TANAKA_COMMERCIAL_WINDOW_MINUTES = 240
 
@@ -159,7 +173,9 @@ def follow_up_delivery_text(message: str, *, business_id: str, stage: str, attem
     if stage in {"INCOMPLETE_INTENT", "PAYMENT_PENDING"}:
         return ""
     if stage in {"FIRST_RESPONSE", "CATALOG_SENT"}:
-        return _TANAKA_DISCOVERY_FOLLOW_UP[1] if attempt == 2 else ""
+        if attempt == 2:
+            return _TANAKA_AREPA_FOLLOW_UP if message == _TANAKA_AREPA_FOLLOW_UP else _TANAKA_DISCOVERY_FOLLOW_UP[1]
+        return ""
     return message
 
 
@@ -312,30 +328,35 @@ def follow_up_plan(response: str, requested_files: list[str], model_message: str
     if not_before is not None:
         message = model_message or "Hola 😊 Retomamos en la fecha que acordamos. ¿Te ayudo a continuar con tu pedido?"
         return FollowUpPlan("DEFERRED_DELIVERY", (-1,), (message,))
+    if business_id == "tanaka":
+        if (state or {}).get("current_state") == "PAYMENT_PENDING" or _TANAKA_PAYMENT_PENDING.search(text):
+            message = model_message or "¿Te ayudo a dejar tu pedido listo? Si ya tienes el comprobante, puedes enviarlo por aquí. 😊"
+            return FollowUpPlan("PAYMENT_PENDING", (45,), (message,))
+        if _TANAKA_CHECKOUT_DETAIL.search(text):
+            message = model_message or "Si quieres continuar con tu pedido, puedes enviarme el dato que quedó pendiente. 😊"
+            return FollowUpPlan("INCOMPLETE_INTENT", (45,), (message,))
+        if requested_files and contextual_close_only:
+            return tanaka_contextual_close_only()
+        interest = _normal(customer_message)
+        second_message = _TANAKA_DISCOVERY_FOLLOW_UP[1]
+        if re.search(r"\barepas?\b", interest) and re.search(r"\b(?:fitbonos?|pandebonos?)\b", interest):
+            second_message = _TANAKA_AREPA_FOLLOW_UP
+        return FollowUpPlan(
+            "CATALOG_SENT" if requested_files else "FIRST_RESPONSE",
+            (30, 180, TANAKA_CONTEXTUAL_CLOSE_MINUTES),
+            (model_message or _TANAKA_DISCOVERY_FOLLOW_UP[0], second_message, ""),
+            contextual_close_attempt=3,
+        )
     payment_pending = re.search(r"\b(comprobante|transferencia|pago|metodo de pago|total (?:es|de))\b", text)
-    if requested_files and not (business_id == "tanaka" and payment_pending):
-        if business_id == "tanaka":
-            if contextual_close_only:
-                return tanaka_contextual_close_only()
-            return FollowUpPlan("CATALOG_SENT", (30, 180, TANAKA_CONTEXTUAL_CLOSE_MINUTES),
-                                (model_message or _TANAKA_DISCOVERY_FOLLOW_UP[0], _TANAKA_DISCOVERY_FOLLOW_UP[1], ""),
-                                contextual_close_attempt=3)
+    if requested_files:
         message = model_message or DEFAULT_CATALOG_FOLLOW_UP_MESSAGE
         return FollowUpPlan("CATALOG_SENT", (15, 120, -1), (message, message, message))
     if payment_pending:
         message = model_message or "¿Te ayudo a dejarlo confirmado? Apenas completes el pago o me confirmes el método, seguimos con tu pedido 😊"
-        if business_id == "tanaka":
-            return FollowUpPlan("PAYMENT_PENDING", (45,), (message,))
         return FollowUpPlan("PAYMENT_PENDING", (8, 30, 120), (message, message, message))
     if model_message or re.search(r"\b(barrio|ciudad|domicilio|recog(?:er|ida)|cantidad|producto|combo)\b", text):
         message = model_message or "Te dejo adelantado lo que elegiste 😊 Solo me falta el siguiente dato para confirmar el total. ¿Me lo compartes?"
-        if business_id == "tanaka":
-            return FollowUpPlan("INCOMPLETE_INTENT", (45,), (message,))
         return FollowUpPlan("INCOMPLETE_INTENT", (10, 45, 180), (message, message, message))
-    if business_id == "tanaka":
-        return FollowUpPlan("FIRST_RESPONSE", (30, 180, TANAKA_CONTEXTUAL_CLOSE_MINUTES),
-                            (_TANAKA_DISCOVERY_FOLLOW_UP[0], _TANAKA_DISCOVERY_FOLLOW_UP[1], ""),
-                            contextual_close_attempt=3)
     message = model_message or "Hola 😊 ¿Quieres que te ayude a elegir la opción que mejor se ajuste a lo que buscas?"
     return FollowUpPlan("FIRST_RESPONSE", (10, 90, -1), (message, message, message))
 

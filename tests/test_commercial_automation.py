@@ -132,6 +132,23 @@ def test_contextual_close_replaces_legacy_third_attempt_and_stays_inside_four_ho
     assert resolve_follow_up_schedule(portfolio, evening, evening + timedelta(hours=4), business_id="tanaka") == []
 
 
+def test_tanaka_product_choice_keeps_varied_follow_ups_without_late_messages():
+    plan = follow_up_plan(
+        "Tenemos FitBonos de 10 o 20, y arepas de yuca o de plátano. ¿Cuáles te gustaría llevar?",
+        [], "¿Te ayudo a elegir la presentación?",
+        customer_message="¡Hola! Quiero pedir pandebonos y arepas.", business_id="tanaka",
+    )
+    assert plan.stage == "FIRST_RESPONSE"
+    assert plan.delays_minutes == (30, 180, 235)
+    assert plan.messages[0] == "¿Te ayudo a elegir la presentación?"
+    assert "acompañar los FitBonos" in plan.messages[1]
+    assert follow_up_delivery_text(plan.messages[1], business_id="tanaka", stage=plan.stage, attempt=2) == plan.messages[1]
+    colombia = ZoneInfo("America/Bogota")
+    inbound = datetime(2026, 12, 2, 15, 36, tzinfo=colombia)
+    scheduled = resolve_follow_up_schedule(plan, inbound, inbound + timedelta(hours=4), business_id="tanaka")
+    assert len(scheduled) == 1 and scheduled[0].send_at == inbound + timedelta(minutes=30)
+
+
 def test_deferred_delivery_is_resumed_at_next_service_opening():
     plan = follow_up_plan("Te atendemos mañana", [], not_before=datetime(2026, 10, 19, 8))
     assert plan.stage == "DEFERRED_DELIVERY"
