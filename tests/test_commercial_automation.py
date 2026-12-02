@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -13,6 +13,7 @@ from commercial_intents import (
     is_terminal_customer_message,
     normalize_follow_up_message,
 )
+from follow_up_policy import resolve_follow_up_schedule
 from queue_client import follow_up_delay_seconds
 
 
@@ -104,11 +105,11 @@ def test_incomplete_and_payment_stages_use_aggressive_cadences_and_context():
 def test_tanaka_reminders_vary_the_copy_and_limit_checkout_repeats():
     first = "¿Te ayudo a elegir según lo que buscas?"
     plan = follow_up_plan("Te comparto las opciones", ["catalogo_tanaka"], first, business_id="tanaka")
-    assert plan.delays_minutes == (30, 180, -1)
+    assert plan.delays_minutes == (30, 180, 235)
     assert plan.messages[0] == first
-    assert len(set(plan.messages)) == 3
+    assert plan.contextual_close_attempt == 3 and plan.messages[2] == ""
     assert follow_up_delivery_text(first, business_id="tanaka", stage=plan.stage, attempt=2) == plan.messages[1]
-    assert follow_up_delivery_text(first, business_id="tanaka", stage=plan.stage, attempt=3) == plan.messages[2]
+    assert follow_up_delivery_text(first, business_id="tanaka", stage=plan.stage, attempt=3) == ""
     assert follow_up_delivery_text(first, business_id="tanaka", stage=plan.stage, attempt=4) == ""
     assert follow_up_delivery_text(first, business_id="velvet", stage=plan.stage, attempt=2) == first
     incomplete = follow_up_plan("¿Me confirmas el barrio?", [], first, business_id="tanaka")
@@ -117,6 +118,18 @@ def test_tanaka_reminders_vary_the_copy_and_limit_checkout_repeats():
     assert payment.stage == "PAYMENT_PENDING" and payment.delays_minutes == (45,)
     assert follow_up_delivery_text(first, business_id="tanaka", stage=payment.stage, attempt=2) == ""
     assert follow_up_plan("Te comparto el catálogo", ["catalogo_tanaka"], "", business_id="tanaka") is None
+
+
+def test_contextual_close_replaces_legacy_third_attempt_and_stays_inside_four_hours():
+    portfolio = follow_up_plan("Te comparto el portafolio en fotos", ["catalogo_tanaka"],
+                               business_id="tanaka", contextual_close_only=True)
+    assert portfolio.contextual_close_attempt == 1
+    colombia = ZoneInfo("America/Bogota")
+    inbound = datetime(2026, 12, 1, 9, 0, tzinfo=colombia)
+    eligible = resolve_follow_up_schedule(portfolio, inbound, inbound + timedelta(hours=4), business_id="tanaka")
+    assert len(eligible) == 1 and eligible[0].send_at == inbound + timedelta(minutes=235)
+    evening = inbound.replace(hour=15)
+    assert resolve_follow_up_schedule(portfolio, evening, evening + timedelta(hours=4), business_id="tanaka") == []
 
 
 def test_deferred_delivery_is_resumed_at_next_service_opening():

@@ -121,6 +121,7 @@ class FollowUpPlan:
     stage: str
     delays_minutes: tuple[int, ...]
     messages: tuple[str, ...]
+    contextual_close_attempt: int = 0
 
 
 DEFAULT_CATALOG_FOLLOW_UP_MESSAGE = (
@@ -134,9 +135,13 @@ _LEGACY_CATALOG_FOLLOW_UP_MESSAGE = (
 _TANAKA_DISCOVERY_FOLLOW_UP = (
     "Si todavía estás mirando opciones, con gusto te ayudo a elegir. 😊",
     "¿Se te antoja algo dulce listo para comer o prefieres ideas para un desayuno rápido?",
-    "Si eres de chocolate, te puedo contar del brownie keto. Si prefieres algo salado, "
-    "te puedo recomendar dos opciones para el desayuno con sus precios. Cuando quieras, seguimos por aquí. 😊",
 )
+TANAKA_CONTEXTUAL_CLOSE_MINUTES = 235
+TANAKA_COMMERCIAL_WINDOW_MINUTES = 240
+
+
+def tanaka_contextual_close_only(stage="CATALOG_SENT") -> FollowUpPlan:
+    return FollowUpPlan(stage, (TANAKA_CONTEXTUAL_CLOSE_MINUTES,), ("",), contextual_close_attempt=1)
 
 
 def normalize_follow_up_message(message: str) -> str:
@@ -154,7 +159,7 @@ def follow_up_delivery_text(message: str, *, business_id: str, stage: str, attem
     if stage in {"INCOMPLETE_INTENT", "PAYMENT_PENDING"}:
         return ""
     if stage in {"FIRST_RESPONSE", "CATALOG_SENT"}:
-        return _TANAKA_DISCOVERY_FOLLOW_UP[attempt - 1] if 2 <= attempt <= 3 else ""
+        return _TANAKA_DISCOVERY_FOLLOW_UP[1] if attempt == 2 else ""
     return message
 
 
@@ -298,7 +303,7 @@ def unregistered_presentation_reason(text, approved_instruction):
     return None
 
 
-def follow_up_plan(response: str, requested_files: list[str], model_message: str | None = None, *, customer_message="", state=None, handoff_requested=False, not_before=None, business_id="") -> FollowUpPlan | None:
+def follow_up_plan(response: str, requested_files: list[str], model_message: str | None = None, *, customer_message="", state=None, handoff_requested=False, not_before=None, business_id="", contextual_close_only=False) -> FollowUpPlan | None:
     """Choose a stage while keeping business-authored text or neutral defaults."""
     if follow_up_suppression_reason(customer_message, state=state, handoff_requested=handoff_requested, model_message=model_message):
         return None
@@ -310,7 +315,11 @@ def follow_up_plan(response: str, requested_files: list[str], model_message: str
     payment_pending = re.search(r"\b(comprobante|transferencia|pago|metodo de pago|total (?:es|de))\b", text)
     if requested_files and not (business_id == "tanaka" and payment_pending):
         if business_id == "tanaka":
-            return FollowUpPlan("CATALOG_SENT", (30, 180, -1), (model_message or _TANAKA_DISCOVERY_FOLLOW_UP[0], *_TANAKA_DISCOVERY_FOLLOW_UP[1:]))
+            if contextual_close_only:
+                return tanaka_contextual_close_only()
+            return FollowUpPlan("CATALOG_SENT", (30, 180, TANAKA_CONTEXTUAL_CLOSE_MINUTES),
+                                (model_message or _TANAKA_DISCOVERY_FOLLOW_UP[0], _TANAKA_DISCOVERY_FOLLOW_UP[1], ""),
+                                contextual_close_attempt=3)
         message = model_message or DEFAULT_CATALOG_FOLLOW_UP_MESSAGE
         return FollowUpPlan("CATALOG_SENT", (15, 120, -1), (message, message, message))
     if payment_pending:
@@ -324,7 +333,9 @@ def follow_up_plan(response: str, requested_files: list[str], model_message: str
             return FollowUpPlan("INCOMPLETE_INTENT", (45,), (message,))
         return FollowUpPlan("INCOMPLETE_INTENT", (10, 45, 180), (message, message, message))
     if business_id == "tanaka":
-        return FollowUpPlan("FIRST_RESPONSE", (30, 180, -1), _TANAKA_DISCOVERY_FOLLOW_UP)
+        return FollowUpPlan("FIRST_RESPONSE", (30, 180, TANAKA_CONTEXTUAL_CLOSE_MINUTES),
+                            (_TANAKA_DISCOVERY_FOLLOW_UP[0], _TANAKA_DISCOVERY_FOLLOW_UP[1], ""),
+                            contextual_close_attempt=3)
     message = model_message or "Hola 😊 ¿Quieres que te ayude a elegir la opción que mejor se ajuste a lo que buscas?"
     return FollowUpPlan("FIRST_RESPONSE", (10, 90, -1), (message, message, message))
 

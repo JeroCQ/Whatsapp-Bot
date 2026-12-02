@@ -146,10 +146,12 @@ def resume_notice(config, phone, trigger):
 
 
 def deliver_notice(business, phone, source_id):
+    from commercial_intents import tanaka_contextual_close_only
     from config import config
     from database import save_message_log, supabase
+    from follow_up_policy import parse_timestamp
     from human_control_store import ControlError
-    from main import get_control_store, send_whatsapp_message
+    from main import get_control_store, schedule_follow_up_sequence, send_whatsapp_message
     from observability import current_trace, message_trace
     from processing_lock import phone_lock
     from provider_errors import ProviderError
@@ -212,3 +214,12 @@ def deliver_notice(business, phone, source_id):
             if is_ai and provider_id:
                 save_message_log(phone, "model", NOTICE)
             _notice(supabase, business, phone, source_id, status)
+            if is_ai and status == "sent" and business == "tanaka":
+                inbound_ids = control.get("inbound_message_ids") or []
+                last_expiry = parse_timestamp(expiry)
+                if inbound_ids and last_expiry:
+                    with message_trace(crm_control_version=control["version"], source_event_id=inbound_ids[-1]):
+                        schedule_follow_up_sequence(
+                            phone, tanaka_contextual_close_only("PURCHASE_CONFIRMED"),
+                            customer_message_received_at=last_expiry - timedelta(hours=24),
+                        )

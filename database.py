@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import uuid
 
@@ -244,23 +244,111 @@ def save_message_log(phone_number: str, role: str, content: str, *, metadata=Non
         print(f"Error guardando log de mensaje: {e}")
 
 
-def promotion_question_exists(phone_number, provider_id):
+_ACCEPTED_QUESTION_STATUSES = ("accepted", "delivered", "read")
+_PLANNED_QUESTION_STATUSES = ("sending", "unknown", *_ACCEPTED_QUESTION_STATUSES)
+
+
+def _promotion_question_attempt(phone_number, statuses):
     from promotion_permission import QUESTION
 
-    rows = supabase.table("message_logs").select("id").eq("phone_number", phone_number).eq(
-        "role", "asesor").eq("content", QUESTION).eq("metadata->>provider_message_id", provider_id).limit(1).execute()
-    return bool(rows.data)
+    value = '"' + QUESTION.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    return (supabase.table("crm_send_attempts").select("attempt_id").eq("business_id", config.BUSINESS_ID)
+            .eq("phone_number", phone_number).in_("status", statuses).or_(
+                f"request->payload->>text.eq.{value},request->payload->text->>body.eq.{value},"
+                f"request->payload->interactive->body->>text.eq.{value}"))
+
+
+def _promotion_question_log(phone_number):
+    from promotion_permission import QUESTION
+
+    return supabase.table("message_logs").select("id").eq("phone_number", phone_number).eq("content", QUESTION)
+
+
+def promotion_question_exists(phone_number, provider_id, *, at=None, after=None):
+    if not provider_id:
+        return False
+    logged = (_promotion_question_log(phone_number).eq("metadata->>provider_message_id", provider_id)
+              .or_(f"role.eq.asesor,and(role.eq.model,metadata->>business_id.eq.{config.BUSINESS_ID})"))
+    attempted = _promotion_question_attempt(phone_number, _ACCEPTED_QUESTION_STATUSES).eq("provider_message_id", provider_id)
+    if at is not None:
+        latest = (at + timedelta(minutes=1)).isoformat()
+        logged, attempted = logged.lte("created_at", latest), attempted.lte("created_at", latest)
+    if after is not None:
+        since = after.isoformat()
+        logged, attempted = logged.gt("created_at", since), attempted.gt("created_at", since)
+    return bool(logged.limit(1).execute().data or attempted.limit(1).execute().data)
 
 
 def promotion_question_available(phone_number):
-    from promotion_permission import QUESTION
-
-    asked = supabase.table("crm_send_attempts").select("attempt_id").eq("business_id", config.BUSINESS_ID).eq(
-        "phone_number", phone_number).eq("request->payload->>text", QUESTION).in_(
-        "status", ["sending", "unknown", "accepted", "delivered", "read"]).limit(1).execute()
+    asked = _promotion_question_attempt(phone_number, _PLANNED_QUESTION_STATUSES).limit(1).execute()
+    if asked.data:
+        return False
+    sent = (_promotion_question_log(phone_number).eq("role", "model")
+            .eq("metadata->>business_id", config.BUSINESS_ID)
+            .neq("metadata->>provider_message_id", "").limit(1).execute())
+    if sent.data:
+        return False
     answered = supabase.table("message_logs").select("id").eq("phone_number", phone_number).eq(
         "metadata->>source", "promotion_permission").limit(1).execute()
-    return not asked.data and not answered.data
+    return not answered.data
+
+
+def _verified_promotion_event(phone_number, row):
+    from black_week import ACTIONS, OFFERS, TANAKA_ACTIONS, VERSION as BLACK_WEEK_VERSION, message_id
+    from promotion_permission import VERSION, choice_from_message
+
+    meta = row["metadata"]
+    status, version = meta["permission_status"], meta["permission_version"]
+    inbound = meta["source_event_id"]
+    question = meta.get("permission_question_id")
+    at = datetime.fromisoformat(meta["received_at"].replace("Z", "+00:00"))
+    if (at.tzinfo is None or not message_id(inbound) or status not in {"granted", "denied", "revoked"}
+            or (question is not None and (not message_id(question) or question == inbound))):
+        raise ValueError("Invalid promotion evidence")
+    if version == BLACK_WEEK_VERSION:
+        choices = TANAKA_ACTIONS if config.BUSINESS_ID == "tanaka" else ACTIONS
+        if ((config.BUSINESS_ID, str(config.WA_PHONE_NUMBER_ID)) not in OFFERS
+                or not question or choices.get(row["content"]) != status):
+            raise ValueError("Unverified campaign permission")
+    elif version == VERSION:
+        evidence = {"type": "text", "text": {"body": row["content"]}, "context": {"id": question}}
+        if (choice_from_message(evidence) != (status, question)
+                or (question and not promotion_question_exists(phone_number, question, at=at))):
+            raise ValueError("Unverified promotion permission")
+    else:
+        raise ValueError("Unknown promotion evidence version")
+    return status, version, question, at
+
+
+def promotion_permission_status(phone_number):
+    """Read verified local webhook evidence for the current business and sender."""
+    from black_week import VERSION as BLACK_WEEK_VERSION
+
+    def latest_event():
+        return (supabase.table("message_logs").select("id,content,metadata").eq("phone_number", phone_number)
+                .eq("role", "system").eq("metadata->>source", "promotion_permission")
+                .eq("metadata->>business_id", config.BUSINESS_ID)
+                .eq("metadata->>channel_id", str(config.WA_PHONE_NUMBER_ID))
+                .order("metadata->>received_at", desc=True).order("id", desc=True).limit(1))
+
+    try:
+        rows = latest_event().execute().data
+        if not rows:
+            return "unknown"
+        status, version, question, at = _verified_promotion_event(phone_number, rows[0])
+        if status != "granted":
+            return status
+
+        # The same stale-grant protection used by the CRM consent projection.
+        previous = latest_event().in_("metadata->>permission_status", ("denied", "revoked")).execute().data
+        if previous:
+            previous_status, _, _, previous_at = _verified_promotion_event(phone_number, previous[0])
+            if (at <= previous_at or version == BLACK_WEEK_VERSION
+                    or (question and not promotion_question_exists(phone_number, question, at=at, after=previous_at))):
+                return previous_status
+        return status
+    except Exception:
+        return "unavailable"
 
 
 def store_promotion_answer(phone_number, inbound_id, received_at, answer, question_id, evidence, *, version=None):

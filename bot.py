@@ -588,7 +588,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 and (requests_photo_portfolio(text) or general_products)):
             next_step = purchase_type_question if qualification_pending else "¿Qué producto te interesa?"
             return BotTurn(with_hours(f"Te comparto el portafolio en fotos. {next_step}"), list(portfolio),
-                           follow_up_message="", photo_portfolio=True)
+                           follow_up_message=None if pdf_fallback else "", photo_portfolio=True)
         if not is_image and config.BUSINESS_ID == "tanaka":
             reply = tanaka_retail_reply(text, SYSTEM_INSTRUCTION, ad_topic)
             if not reply and ad_topic in {"general", "postres_keto"} and is_simple_greeting(text):

@@ -68,7 +68,11 @@ from queue_client import (
     claim_internal_alert,
     follow_ups_enabled,
 )
-from commercial_intents import FollowUpPlan, ad_topic, follow_up_delivery_text, follow_up_plan, follow_up_suppression_reason, follow_up_preference_patch, human_control_active, customer_closes_without_pending_request, is_terminal_customer_message
+from commercial_intents import (
+    TANAKA_COMMERCIAL_WINDOW_MINUTES, FollowUpPlan, ad_topic, customer_closes_without_pending_request,
+    follow_up_delivery_text, follow_up_plan, follow_up_preference_patch, follow_up_suppression_reason,
+    human_control_active, is_terminal_customer_message,
+)
 from follow_up_policy import parse_timestamp, load_business_policy, resolve_follow_up_schedule, customer_agreed_not_before, next_eligible_contact_at, message_announces_opening
 from observability import operational_event, message_trace, current_trace, record_provider_message_id, update_trace
 from webhook_utils import (
@@ -252,15 +256,20 @@ def send_whatsapp_message(to_number: str, text: str):
         "type": "text",
         "text": {"preview_url": False, "body": text},
     }
-    if getattr(config, "CRM_PROMOTION_CONSENT_ENABLED", False) and current_trace().get("source") == "human":
+    trace = current_trace()
+    if getattr(config, "CRM_PROMOTION_CONSENT_ENABLED", False):
         from promotion_permission import QUESTION, buttons
-        if text == QUESTION and current_trace().get("crm_reserved_attempt"):
+        advisor_question = trace.get("source") == "human" and trace.get("crm_reserved_attempt")
+        final_question = trace.get("source") == "follow_up" and trace.get("follow_up_action") == "promotion_question"
+        if text == QUESTION and (advisor_question or final_question):
             payload.pop("text")
             payload.update(type="interactive", interactive=buttons())
     try:
         with automatic_send_gate(config, get_control_store, to_number, payload):
             if uses_crm(config):
                 payload["biz_opaque_callback_data"] = current_trace()["crm_reserved_attempt"]
+            if trace.get("commercial_close_expires_at"):
+                _check_customer_window()
             response = post(url, headers=headers, json=payload)
             if not 200 <= response.status_code < 300:
                 raise provider_error("meta", "send_text", response, (config.WA_TOKEN,))
@@ -271,13 +280,18 @@ def send_whatsapp_message(to_number: str, text: str):
 
 
 def _check_customer_window():
-    expiry = current_trace().get("meta_window_expires_at")
+    trace = current_trace()
+    expiry = trace.get("meta_window_expires_at")
     if expiry is not None and not meta_window_is_open(expiry):
         raise ProviderError("meta", "window_validation", 400, message="original_customer_window_expired")
-    if current_trace().get("source") == "follow_up":
+    if trace.get("source") == "follow_up":
         now = datetime.now(timezone.utc)
+        close_deadline = trace.get("commercial_close_expires_at")
+        if close_deadline and not meta_window_is_open(close_deadline, now):
+            raise ProviderError("meta", "window_validation", 400, message="commercial_close_window_expired",
+                                confirmed_not_sent=True)
         eligible = next_eligible_contact_at(now, business_id=config.BUSINESS_ID,
-            requires_operation=bool(current_trace().get("requires_operation")))
+            requires_operation=bool(trace.get("requires_operation")))
         if eligible > now:
             raise ProviderError("meta", "contact_calendar_validation", 400, message="contact_calendar_closed")
 
@@ -286,7 +300,7 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
                              stage: str = "LEGACY", attempt: int = 1,
                              scheduled_at: str = "", meta_window_expires_at: str = "", *,
                              business_id=None, phone_number_id=None, reference_at=None, source_event_id="", preflight_retry=0,
-                             crm_control_version=None):
+                             crm_control_version=None, contextual_close=False):
     """Legacy positional jobs remain loadable; every send uses the current guard."""
     if (business_id is not None and business_id != config.BUSINESS_ID) or (phone_number_id is not None and str(phone_number_id) != str(config.WA_PHONE_NUMBER_ID)):
         return {"status": "wrong_deployment"}
@@ -294,7 +308,7 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
         operational_event("FOLLOW_UP_SKIPPED", phone=phone_number, stage=stage,
                           reason="disabled_by_configuration", attempt=attempt, result="not_sent")
         return {"status": "disabled_by_configuration"}
-    if message and message.strip():
+    if not contextual_close and message and message.strip():
         message = follow_up_delivery_text(message, business_id=config.BUSINESS_ID, stage=stage, attempt=attempt)
         if not message:
             operational_event("FOLLOW_UP_SKIPPED", phone=phone_number, stage=stage,
@@ -332,18 +346,33 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
         expiry = parse_timestamp(meta_window_expires_at)
         reference = parse_timestamp(reference_at) or (expiry - timedelta(hours=24) if expiry else None)
         reference_verified = bool(reference_at)
+        close_deadline = None
+        tanaka_discovery = config.BUSINESS_ID == "tanaka" and stage in {"CATALOG_SENT", "FIRST_RESPONSE"}
+        if contextual_close and (config.BUSINESS_ID != "tanaka" or not uses_crm(config)):
+            return event("commercial_close_missing_verified_context")
+        if contextual_close or tanaka_discovery:
+            if not reference_verified or not reference:
+                return event("commercial_close_missing_verified_context")
+            close_deadline = reference + timedelta(minutes=TANAKA_COMMERCIAL_WINDOW_MINUTES)
+            if now >= close_deadline:
+                return event("commercial_close_window_expired")
+            update_trace(commercial_close_expires_at=close_deadline.isoformat())
         requires_operation = stage == "DEFERRED_DELIVERY" or message_announces_opening(message)
         if not expiry or not meta_window_is_open(meta_window_expires_at, now):
             return event("meta_24h_window_closed_no_approved_template" if expiry else "legacy_missing_original_window")
-        if not message or not message.strip():
+        if not contextual_close and (not message or not message.strip()):
             return event("explicit_empty_follow_up")
         policy = load_business_policy(config.BUSINESS_ID)
 
         def requeue(target, reason, *, preflight_failure=False):
+            if contextual_close:
+                return event(reason)
             if preflight_failure and preflight_retry >= 2:
                 return event("preflight_recovery_exhausted")
             target = next_eligible_contact_at(target, business_id=config.BUSINESS_ID,
                                               requires_operation=requires_operation)
+            if close_deadline and target >= close_deadline:
+                return event("commercial_close_window_expired")
             if target >= expiry:
                 return event("reschedule_outside_original_meta_window")
             delay = max(1, int((target - datetime.now(timezone.utc)).total_seconds()) + 1)
@@ -398,8 +427,29 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
                 if (received and received > reference) or (source_event_id and metadata.get("source_event_id") and metadata["source_event_id"] != source_event_id):
                     return event("customer_replied_after_sequence")
                 reason = follow_up_suppression_reason(latest_user.get("content", ""), state=state)
-                if reason:
+                if reason and not (
+                    contextual_close and stage == "PURCHASE_CONFIRMED"
+                    and reason == "terminal_customer_signal"
+                    and str(latest_user.get("content") or "").strip(" .!¡¿?").casefold() in {
+                        "ya pagué", "pagué", "pago realizado", "hice la transferencia",
+                        "adjunto el comprobante", "pedido confirmado", "compra confirmada",
+                    }
+                ):
                     return event(reason)
+            if contextual_close:
+                if not latest_user:
+                    return event("commercial_close_missing_customer_message")
+                from follow_up_close import choose_tanaka_close
+                try:
+                    decision = choose_tanaka_close(phone_number, state, logs, reference=reference, now=now)
+                except Exception as error:
+                    operational_event("FOLLOW_UP_SKIPPED", phone=phone_number, stage=stage,
+                                      reason="commercial_close_context_unavailable", result=type(error).__name__)
+                    return {"status": "commercial_close_context_unavailable"}
+                if not decision:
+                    return event("commercial_close_no_relevant_action")
+                action, message = decision
+                update_trace(follow_up_action=action)
             reservation = reserve_follow_up_attempt(phone_number, token, stage, attempt,
                                                     min_spacing_seconds=policy.min_spacing_seconds)
             if reservation["status"] == "deferred":
@@ -436,14 +486,19 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
                 confirmed = isinstance(exc, ProviderError) and (exc.confirmed_not_sent or (exc.status is not None and 400 <= exc.status < 500))
                 outcome = "confirmed_failure" if confirmed else "unknown"
                 result = finish_follow_up_attempt(phone_number, token, stage, attempt, lease, outcome=outcome)
-                if confirmed and result["status"] == "retry":
+                if confirmed and result["status"] == "retry" and not contextual_close:
                     reason = "confirmed_pre_send_failure_retry" if isinstance(exc, ProviderError) and exc.confirmed_not_sent else "confirmed_provider_rejection_retry"
                     return requeue(datetime.fromtimestamp(result["retry_at"], timezone.utc), reason)
                 reason = "pre_send_failure_exhausted" if isinstance(exc, ProviderError) and exc.confirmed_not_sent else ("provider_rejected_exhausted" if confirmed else "provider_result_ambiguous_manual_review")
                 return event(reason)
             result = finish_follow_up_attempt(phone_number, token, stage, attempt, lease, outcome="accepted",
                                               provider_message_id=current_trace().get("provider_message_id", ""))
-            save_message_log(phone_number, "model", message)
+            if contextual_close:
+                save_message_log(phone_number, "model", message, metadata={
+                    "delivery_status": "accepted", "channel_id": str(config.WA_PHONE_NUMBER_ID),
+                })
+            else:
+                save_message_log(phone_number, "model", message)
             return event("customer_silent", result["status"], "FOLLOW_UP_SENT")
 
 
@@ -493,7 +548,12 @@ def schedule_follow_up_sequence(phone_number: str, plan, *, customer_message_rec
                               reason="missing_original_inbound_timestamp", result="not_scheduled")
             return
         expiry = window_start + timedelta(hours=24)
-        eligible = resolve_follow_up_schedule(plan, window_start, expiry, business_id=config.BUSINESS_ID,
+        close_attempt = getattr(plan, "contextual_close_attempt", 0)
+        scheduling_deadline = (
+            min(expiry, window_start + timedelta(minutes=TANAKA_COMMERCIAL_WINDOW_MINUTES))
+            if close_attempt else expiry
+        )
+        eligible = resolve_follow_up_schedule(plan, window_start, scheduling_deadline, business_id=config.BUSINESS_ID,
                                               agreed_not_before=agreed_not_before, now=now)
         if not eligible:
             operational_event("FOLLOW_UP_SKIPPED", phone=phone_number, stage=plan.stage,
@@ -503,12 +563,14 @@ def schedule_follow_up_sequence(phone_number: str, plan, *, customer_message_rec
                                    reference_at=window_start, event_id=current_trace().get("source_event_id", ""))
         for item in eligible:
             attempt, scheduled = item.attempt, item.send_at
-            seconds = max(1, int((scheduled - now).total_seconds()))
+            contextual_close = attempt == close_attempt
+            seconds = max(1, int((scheduled - now).total_seconds()) + int(contextual_close))
             enqueue_in(
                 seconds, send_scheduled_follow_up, phone_number, token,
                 plan.messages[attempt - 1], plan.stage, attempt, scheduled.isoformat(),
                 expiry.isoformat(), business_id=config.BUSINESS_ID, phone_number_id=config.WA_PHONE_NUMBER_ID,
                 reference_at=window_start.isoformat(), source_event_id=current_trace().get("source_event_id", ""),
+                **({"contextual_close": True} if contextual_close else {}),
                 **control_kwargs,
                 job_id=f"follow-up-{config.BUSINESS_ID}-{phone_number}-{plan.stage}-{attempt}-{token}",
             )
@@ -1730,7 +1792,8 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                 not_before = None
             plan = follow_up_plan(ai_turn.response, delivered_files, ai_turn.follow_up_message,
                                   customer_message=message_body, state=new_state, handoff_requested=getattr(ai_turn, "handoff_requested", False),
-                                  not_before=not_before, business_id=config.BUSINESS_ID)
+                                  not_before=not_before, business_id=config.BUSINESS_ID,
+                                  contextual_close_only=bool(getattr(ai_turn, "photo_portfolio", False)))
             if plan is None:
                 operational_event("FOLLOW_UP_SKIPPED", phone=sender_phone, stage="DECISION",
                                   reason=follow_up_suppression_reason(message_body, state=new_state,
