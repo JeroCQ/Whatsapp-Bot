@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
@@ -99,7 +100,7 @@ def get_control_store():
 def get_source_reader():
     import database
     return SupabaseSourceReader(database.supabase, config.BUSINESS_ID, human_provider(config))
-from file_catalog import advisor_file_command, advisor_file_notes, without_unsent_file_claims
+from file_catalog import active_photo_portfolio, advisor_file_command, advisor_file_notes, without_unsent_file_claims
 from dashboard_api import admin_auth, router as dashboard_router, validate_deployment_client
 
 app = FastAPI()
@@ -134,6 +135,15 @@ class BulkCatalogRecoveryRequest(BaseModel):
 
 class FileDeliveryError(RuntimeError):
     """Safe technical context for an operational file-delivery handoff."""
+
+
+@dataclass(frozen=True)
+class CatalogDeliveryFailure:
+    detail: str
+    attachment_rejected: bool
+
+    def __str__(self) -> str:
+        return self.detail
 
 
 app.mount("/public", StaticFiles(directory="public"), name="public")
@@ -687,7 +697,7 @@ def upload_public_url_to_meta_media(file_url: str, filename: str, fallback_mime_
     except requests.exceptions.RequestException as exc:
         response = getattr(exc, "response", None)
         detail = response.text if response is not None else str(exc)
-        print(f"[FILE CATALOG] Error uploading fresh catalog bytes to Meta: {detail}")
+        print(f"[FILE CATALOG] Error uploading fresh catalog bytes to Meta: {sanitize_text(detail, (config.WA_TOKEN,))}")
         return None
 
 
@@ -760,10 +770,10 @@ def send_presaved_file(to_number: str, file_id: str, *, raise_on_failure: bool =
         print(f"[FILE CATALOG] Sent file id={file_id} to={to_number}")
         return True
     except requests.exceptions.RequestException as exc:
-        raise ProviderError("meta", "send_catalog", getattr(getattr(exc, "response", None), "status_code", None), message="transport error") from exc
+        raise provider_transport_error("meta", "send_catalog", exc) from exc
 
 
-def deliver_presaved_file(to_number: str, file_id: str) -> tuple[bool, str | None]:
+def deliver_presaved_file(to_number: str, file_id: str) -> tuple[bool, CatalogDeliveryFailure | None]:
     """Deliver one file and retain safe technical context instead of abandoning the turn."""
     try:
         delivered = send_presaved_file(to_number, file_id, raise_on_failure=True)
@@ -776,35 +786,44 @@ def deliver_presaved_file(to_number: str, file_id: str) -> tuple[bool, str | Non
             f"error_type={type(exc).__name__} detail={technical}"
         )
         traceback.print_exc()
-        return False, f"{file_id}: {type(exc).__name__}: {technical}"
+        rejected = isinstance(exc, FileDeliveryError) or (
+            isinstance(exc, ProviderError) and exc.operation == "send_catalog" and (
+                exc.confirmed_not_sent or (exc.status is not None and 400 <= exc.status < 500)
+            )
+        )
+        return False, CatalogDeliveryFailure(f"{file_id}: {type(exc).__name__}: {technical}", rejected)
 
 
 def share_portfolio_fallback(phone: str, failed_files: list[str]) -> bool:
-    """Offer a verified public catalog link when WhatsApp could not attach a photo."""
+    """Cover rejected Tanaka portfolio attachments with a single verified public link."""
     policy = load_business_policy(config.BUSINESS_ID)
-    if not policy.photo_portfolio_pdf_fallback:
+    primary = policy.primary_catalog_id
+    if not policy.photo_portfolio_pdf_fallback or not failed_files:
+        return False
+    photos = active_photo_portfolio(FILE_CATALOG, primary)
+    if not set(failed_files).issubset({primary, *photos}):
         return False
     try:
-        single_photo = failed_files[0] if len(failed_files) == 1 else ""
-        asset = current_catalog_for_whatsapp(single_photo) if single_photo in FILE_CATALOG else None
+        single_photo = failed_files[0] if len(failed_files) == 1 and failed_files[0] in photos else ""
+        asset = current_catalog_for_whatsapp(single_photo) if single_photo else None
         if asset and asset[2] == "image":
             text = f"Puedes abrir la ficha que faltó aquí 😊\n{asset[0]}"
         else:
-            primary = policy.primary_catalog_id
             asset = current_catalog_for_whatsapp(primary) if primary in FILE_CATALOG else None
             if not asset or asset[2] != "document":
                 return False
             text = f"Aquí puedes consultar el portafolio completo 😊\n{asset[0]}"
         if not send_whatsapp_message(phone, text):
             return False
-        save_message_log(phone, "model", text)
-        operational_event("CATALOG_LINK_FALLBACK", phone=phone, stage="CATALOG",
-                          reason="attachment_unavailable", result="accepted")
-        return True
     except Exception as error:
         operational_event("CATALOG_LINK_FALLBACK", phone=phone, stage="CATALOG",
                           reason=type(error).__name__, result="unavailable")
         return False
+    save_message_log(phone, "model", text)
+    save_message_log(phone, "system", f"Enlace de catálogo compartido: {', '.join(failed_files)}")
+    operational_event("CATALOG_LINK_FALLBACK", phone=phone, stage="CATALOG",
+                      reason="attachment_unavailable", result="accepted")
+    return True
 
 
 def upload_chatwoot_attachment_to_meta(attachment_url: str, fallback_mime_type: str = "application/octet-stream", filename: str = "archivo", *, attachment_created_at=None) -> str:
@@ -1758,6 +1777,8 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                     save_message_log(sender_phone, "model", f"[Archivo enviado: {file_id}]")
                 elif technical_error:
                     file_errors.append(technical_error)
+                if not delivered and is_photo_portfolio:
+                    break
         if ai_turn.send_files_before_response and ai_turn.requested_files and not delivered_files:
             ai_turn.response = without_unsent_file_claims(ai_turn.response)
         if ai_turn.response:
@@ -1777,14 +1798,22 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
         if delivered_files:
             save_message_log(sender_phone, "system", f"Archivos enviados: {', '.join(delivered_files)}")
         failed_files = [file_id for file_id in ai_turn.requested_files if file_id not in delivered_files]
+        shared_fallback = bool(
+            file_errors and all(getattr(error, "attachment_rejected", False) for error in file_errors)
+            and share_portfolio_fallback(sender_phone, failed_files)
+        )
         if failed_files:
-            technical_summary = "; ".join(file_errors) or "fallo_no_clasificado"
-            save_message_log(
-                sender_phone,
-                "system",
-                f"ERROR enviando archivos: {', '.join(failed_files)}. Detalle técnico: {technical_summary}",
-            )
-        shared_fallback = bool(failed_files and is_photo_portfolio and share_portfolio_fallback(sender_phone, failed_files))
+            technical_summary = "; ".join(map(str, file_errors)) or "fallo_no_clasificado"
+            if shared_fallback:
+                operational_event("CATALOG_ATTACHMENT_FAILED", phone=sender_phone, stage="CATALOG",
+                                  reason="attachment_rejected", result="link_accepted",
+                                  catalog_ids=failed_files, technical_detail=technical_summary)
+            else:
+                save_message_log(
+                    sender_phone,
+                    "system",
+                    f"ERROR enviando archivos: {', '.join(failed_files)}. Detalle técnico: {technical_summary}",
+                )
         if failed_files and not shared_fallback and not getattr(ai_turn, "catalog_support_only", False):
             reason = (
                 "No se pudo entregar el catálogo solicitado. "
@@ -1955,7 +1984,7 @@ def _handle_advisor_file_command(data: dict, conversation_id) -> bool:
                         delivered, technical_error = deliver_presaved_file(phone, catalog_id)
                         if not delivered:
                             raise ProviderError("meta", "advisor_catalog_command", None,
-                                                message=technical_error or "catalog_delivery_not_confirmed")
+                                                message=str(technical_error or "catalog_delivery_not_confirmed"))
                         # Set this before local logging/feedback: those failures
                         # must never trigger another customer-facing media POST.
                         accepted = True
