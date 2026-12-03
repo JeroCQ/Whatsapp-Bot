@@ -8,7 +8,7 @@ import base64
 import json
 
 _SOURCE = "photo_triage_preflight"
-_EVENT_ID = "synthetic-receipt-20261203-v1"
+_EVENT_ID = "synthetic-receipt-20261203-v2"
 _SYNTHETIC_PNG = (
     "iVBORw0KGgoAAAANSUhEUgAAAYAAAADYAQAAAADKFgk8AAAFQElEQVR42u2azYscRRvAf9XT7vTC6vaK4AjGbXLa"
     "k4wSIXmD2cr+A2quHjLHgCcvorDZqV0XWby8+x+kDYgXwT14EMFYoyPsQXCUgOJHdmYVHUQz3XFIZma7uzx0T3Ze"
