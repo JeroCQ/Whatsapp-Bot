@@ -59,6 +59,7 @@ def request_photo_triage(client, data, mime, caption, names, *, operation="photo
         raise ValueError("photo_input_not_supported")
     inputs = json.dumps({"caption": redact_checkout_text(caption or "")[:350],
                          "products": dict(enumerate(names, start=1))}, ensure_ascii=False)
+    # The Gemini endpoint rejects caller-supplied deadlines below ten seconds.
     response = run_gemini(operation, lambda options: client.models.generate_content(
         model=MODEL, contents=[inputs, types.Part.from_bytes(data=data, mime_type=mime)],
         config=types.GenerateContentConfig(
@@ -66,7 +67,7 @@ def request_photo_triage(client, data, mime, caption, names, *, operation="photo
             response_mime_type="application/json", response_schema=PHOTO_SCHEMA,
             max_output_tokens=240, http_options=options,
         ),
-    ), semaphore=_capacity, model_name=MODEL, attempts=1, request_timeout_seconds=6, operation_timeout_seconds=7)
+    ), semaphore=_capacity, model_name=MODEL, attempts=1, request_timeout_seconds=12, operation_timeout_seconds=18)
     observed = PhotoObservation.model_validate_json(response.text)
     if observed.kind == "known_product":
         index = observed.product_number or 0
