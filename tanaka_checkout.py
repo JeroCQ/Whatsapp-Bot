@@ -21,8 +21,22 @@ class RetailCheckout(BaseModel):
     black_week: bool = Field(default=False, description="Solo si corresponde la promoción vigente y las referencias son elegibles.")
 
 
-FINAL_TOTAL = re.compile(r"\b(?:subtotal|total(?:es)?|a pagar)\b[^$\n]{0,45}\$\s*\d", re.I)
-MONEY = re.compile(r"\$\s*\d|\b\d[\d.]*\s*COP\b", re.I)
+MONEY = re.compile(r"\$\s*\d|\b\d[\d.,]*\s*(?:COP|pesos|mil)\b", re.I)
+FINAL_TOTAL = re.compile(rf"\b(?:subtotal|total(?:es)?|a pagar)\b[^$\n]{{0,45}}(?:{MONEY.pattern})", re.I)
+_PAYMENT_COORDINATES = re.compile(
+    r"@bold\w*\b|\b(?:llave(?:\s+(?:bold|de pago))?|(?:numero\s+de\s+)?cuenta(?:\s+de\s+ahorros)?(?:\s+bancolombia)?)"
+    r"\s*(?::|es\s+)?[\s*_]*(?:@[a-z0-9_][a-z0-9_.-]+|\d{6,})\b"
+)
+_PAYMENT_INSTRUCTION = re.compile(
+    r"\b(?:transfiere|consigna|abona|paga|efectua|realiza)\s+(?:por favor\s+)?"
+    r"(?:a\s+la\s+llave|a\s+la\s+cuenta|(?:el\s+)?pago|(?:la\s+)?transferencia|(?:el\s+)?abono|\$?[\d])|"
+    r"\b(?:envia\w*|comparte\w*|manda\w*|adjunta\w*)\s+(?:el\s+|tu\s+|un\s+)?"
+    r"(?:comprobante|recibo bancario)\b"
+)
+_KEY_ONLY_REQUEST = re.compile(
+    r"(?:(?:por favor|puedes|podrias|me)\s+)*(?:envi\w*|mand\w*|pas\w*|da(?:me|s|r)|regal\w*|compart\w*|cual es)"
+    r"\s+(?:la\s+)?llave(?:\s+(?:bold|de pago|para transferir))?(?:\s+por favor)?"
+)
 _DELIVERY_QUESTION = re.compile(
     r"(?:(?:hola|buenas)[, ]+)?(?:que|cuanto)\s+(?:vale|cuesta|sale)\s+(?:el\s+)?(?:domicilio|envio)"
     r"(?:\s+(?:a|en|para|hasta)\s+([a-z0-9 .-]{2,55}))?"
@@ -35,6 +49,20 @@ def _normalize(value):
 
 def _cop(value):
     return f"${value:,}".replace(",", ".")
+
+
+def contains_payment_coordinates(reply):
+    return bool(_PAYMENT_COORDINATES.search(_normalize(reply)))
+
+
+def requests_verified_payment(reply, customer_message):
+    """Separate payable totals and collection instructions from payment information."""
+    normalized = _normalize(reply)
+    if FINAL_TOTAL.search(reply) or _PAYMENT_INSTRUCTION.search(normalized):
+        return True
+    # A directly requested key can be shared as information on its own.
+    key_only = _KEY_ONLY_REQUEST.fullmatch(_normalize(customer_message).strip(" ¿?¡!.,")) and not MONEY.search(reply)
+    return not key_only and contains_payment_coordinates(reply)
 
 
 def _delivery_rates(instruction):
@@ -62,10 +90,17 @@ def delivery_only_reply(text, instruction):
 
 def validated_quote(draft, instruction, customer_text, now):
     """Return a verified itemized quote, or no result when evidence is incomplete."""
+    return quote_and_clarification(draft, instruction, customer_text, now)[0]
+
+
+def quote_and_clarification(draft, instruction, customer_text, now):
+    """Build the approved quote or identify the next detail needed to do so."""
     try:
         checkout = RetailCheckout.model_validate(draft)
-    except ValidationError:
-        return None
+    except ValidationError as error:
+        if any(item["loc"] == ("destination",) for item in error.errors()):
+            return None, "¿Me confirmas la zona de entrega o si prefieres recoger en la sede?"
+        return None, "¿Me confirmas la presentación que quieres pedir para calcular el total?"
     tariff = {name: (category, price) for category, name, price in re.findall(
         r"^\|\s*([^|\n]+?)\s*\|\s*([^|\n]+?)\s*\|\s*\$([\d.]+)\s*\|[^|\n]+\|",
         instruction.split("### Maquila por mayor", 1)[0],
@@ -74,7 +109,7 @@ def validated_quote(draft, instruction, customer_text, now):
     rates = _delivery_rates(instruction)
     delivery = 0 if checkout.destination == "Recogida" else rates.get(checkout.destination)
     if delivery is None:
-        return None
+        return None, "¿Me confirmas la zona de entrega para calcular el domicilio?"
     delivery = int(str(delivery).replace(".", ""))
     evidence_text = _normalize(customer_text)
     lines, selected, subtotal = [], set(), 0
@@ -85,7 +120,7 @@ def validated_quote(draft, instruction, customer_text, now):
         evidence = _normalize(item.evidence)
         if (not row or not evidence or evidence not in evidence_text or item.product in selected
                 or marker not in evidence and not (marker == "fitbono" and "pandebono" in evidence)):
-            return None
+            return None, "¿Me confirmas la presentación que quieres pedir para calcular el total?"
         selected.add(item.product)
         category, price = row
         eligible_for_discount = eligible_for_discount and category != "COMBOS" and "combo" not in item.product.lower()
@@ -104,4 +139,4 @@ def validated_quote(draft, instruction, customer_text, now):
     lines.append(f"Total: {_cop(subtotal - discount + delivery)} COP")
     if delivery and checkout.delivery_on_receipt:
         lines.append(f"Productos — {_cop(subtotal - discount)} a pagar ahora. Domicilio al recibir.")
-    return "\n".join(lines)
+    return "\n".join(lines), ""

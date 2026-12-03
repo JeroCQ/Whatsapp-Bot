@@ -129,8 +129,44 @@ def test_tanaka_withholds_unchecked_transfer_total(routed_bot):
         "requested_files": [],
         "trigger_handoff": False,
     })
-    assert "$56.500" not in turn.response and "confirmar el desglose" in turn.response
-    assert turn.handoff_requested and len(pauses) == 1
+    assert "$56.500" not in turn.response and "¿Me confirmas" in turn.response
+    assert not turn.handoff_requested and not pauses
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_keeps_delivery_scheduling_with_ia_even_when_model_drafts_checkout(routed_bot):
+    route, pauses = routed_bot
+    turn = route("Me gustaría mañana para comerlo en mi descanso", {
+        "response": "¿A qué hora es tu descanso mañana? El pago se coordina después de validar la ruta.",
+        "checkout": {"items": [{"product": "Brownie Keto sin azucar 120gr", "packs": 1,
+                                "evidence": "El de 23 mil"}], "destination": "Cali ciudad"},
+        "trigger_handoff": False,
+    })
+    assert "¿A qué hora es tu descanso mañana?" in turn.response
+    assert not turn.handoff_requested and not pauses
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_withholds_unverified_payment_key_but_keeps_independent_handoff(routed_bot):
+    route, pauses = routed_bot
+    turn = route("¿Cuánto vale el envío refrigerado a Bogotá?", {
+        "response": "Puedes pagar a esta llave: @Bold123456. Envíame el comprobante.",
+        "trigger_handoff": True,
+        "handoff_reason": "Cotizar el valor exacto del envío nacional refrigerado",
+    })
+    assert "@Bold" not in turn.response
+    assert "Cotizar el valor exacto del envío nacional refrigerado" == turn.handoff_reason
+    assert len(pauses) == 1
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_link_checkout_preserves_surcharge_and_manual_link_request(routed_bot):
+    route, pauses = routed_bot
+    handoff_reason = "Solicitar al equipo un link de pago"
+    reply = "El total con link de pago es $32.800, incluido el recargo de $800 (2,5 %). Voy a pedir el enlace al equipo."
+    turn = route("¿Puedo pagar por link?", {"response": reply, "trigger_handoff": True, "handoff_reason": handoff_reason})
+    assert reply in turn.response
+    assert turn.handoff_reason == handoff_reason and len(pauses) == 1
 
 
 @pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)

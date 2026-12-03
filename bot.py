@@ -43,7 +43,9 @@ from commercial_intents import (
 from follow_up_policy import load_business_policy, parse_timestamp
 from human_support import human_handoffs_enabled
 from observability import current_trace, operational_event, update_trace
-from tanaka_checkout import FINAL_TOTAL, MONEY, RetailCheckout, delivery_only_reply, validated_quote
+from tanaka_checkout import (
+    MONEY, RetailCheckout, contains_payment_coordinates, delivery_only_reply, quote_and_clarification, requests_verified_payment,
+)
 from database import (
     ensure_bot_only_state,
     get_or_create_customer_state,
@@ -726,31 +728,29 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if (config.BUSINESS_ID == "tanaka" and not has_payment_review and not presentation_reason
                 and not deterministic_b2b_reason and not independent_request and not preapproved_retail_reply):
             checkout = ai_data.get("checkout")
-            payment_text = _payment_text(response_text)
-            is_link_checkout = bool(re.search(r"\b(?:enlace|link)\s+de\s+pago\b|\bpag\w*\s+por\s+link\b", payment_text))
-            payable = FINAL_TOTAL.search(response_text) and (
-                _PAYMENT_REVIEW_WORDS.search(payment_text) or "@bold" in payment_text
-            )
+            is_link_checkout = bool(re.search(r"\b(?:enlace|link)\s+de\s+pago\b|\bpag\w*\s+por\s+link\b", _payment_text(response_text)))
             wants_checkout = re.search(
                 r"\b(?:cuanto\s+(?:debo|tengo que)\s+(?:pagar|transferir)|"
                 r"total\s+(?:de\s+)?(?:mi|el)\s+pedido|pago\s+por\s+transferencia|voy\s+a\s+transferir)\b",
                 _payment_text(text),
             )
-            if not is_link_checkout and (payable or (checkout and (
-                wants_checkout or _PAYMENT_REVIEW_WORDS.search(payment_text) or "@bold" in payment_text
-            ))):
+            payable = requests_verified_payment(response_text, text)
+            if is_link_checkout and contains_payment_coordinates(response_text):
+                response_text = "El link de pago tiene un recargo del 2,5 %. Confirmemos el importe y el enlace antes de pagar."
+                ai_data["follow_up_message"] = ""
+            elif not is_link_checkout and (payable or (checkout and wants_checkout)):
                 customer_text = "\n".join(
                     str(row.get("content") or "") for row in history[-20:] if row.get("role") == "user"
                 ) + "\n" + text
-                quote = validated_quote(checkout, SYSTEM_INSTRUCTION, customer_text, colombia_now)
+                quote, clarification = quote_and_clarification(checkout, SYSTEM_INSTRUCTION, customer_text, colombia_now)
                 if quote:
                     response_text = quote + ("\n\n" + response_text if response_text and not MONEY.search(response_text) else "")
                 else:
-                    operational_event("ORDER_QUOTE_REVIEW_REQUIRED", phone=phone, stage="CHECKOUT",
-                                      reason="missing_tariff_or_customer_order_evidence", result="total_withheld")
-                    response_text = "Necesito confirmar el desglose antes de darte el importe para pagar."
-                    trigger_handoff = handoffs_enabled
-                    reason = "Validar productos y total del pedido antes de solicitar el pago."
+                    operational_event("ORDER_QUOTE_INCOMPLETE", phone=phone, stage="CHECKOUT",
+                                      reason="missing_tariff_or_customer_order_evidence",
+                                      result="manual_review" if trigger_handoff else "clarification_requested")
+                    response_text = ("Voy a confirmar el importe antes de indicarte cómo pagar."
+                                     if trigger_handoff else clarification)
                     ai_data["follow_up_message"] = ""
 
         # A greeting by itself can never satisfy a handoff rule. Keep this deterministic
