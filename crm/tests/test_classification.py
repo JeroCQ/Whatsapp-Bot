@@ -172,6 +172,34 @@ def test_missing_state_fails_conservatively():
     assert "missing_is_paused_conservative_attention" in result["data_quality_warnings"]
 
 
+@pytest.mark.parametrize("already_reconciled", [False, True])
+def test_first_ai_control_state_clears_provisional_human_entry(already_reconciled):
+    messages = [msg(1, "user"), msg(2, "model")]
+    previous = classify({}, messages, {}, AT)
+    if already_reconciled:
+        previous.update(priority_reason="no_human_attention_required", data_quality_warnings=[])
+
+    state = {"human_support_provider": "crm", "crm_control_phase": "ai",
+             "is_paused": False, "crm_control_version": 0}
+    result = classify(state, messages, {}, AT, previous=previous)
+
+    assert result["bucket"] == "ai_active"
+    assert not result["in_human_inbox"]
+    assert result["pending_handoff_at"] is None
+
+
+def test_prior_real_handoff_stays_in_human_inbox_during_state_reconciliation():
+    messages = [msg(1, "user"), msg(2, "system", "HANDOFF: necesita asesor")]
+    previous = classify({}, messages, {}, AT)
+    state = {"human_support_provider": "crm", "crm_control_phase": "ai",
+             "is_paused": False, "crm_control_version": 0}
+
+    result = classify(state, messages, {}, AT, previous=previous)
+
+    assert result["bucket"] == "awaiting_human"
+    assert result["in_human_inbox"]
+
+
 def test_function_does_not_mutate_inputs():
     messages = [msg(2, "user"), msg(1, "system", "RESOLVED: old")]
     before = repr(messages)

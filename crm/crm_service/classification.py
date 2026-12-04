@@ -214,8 +214,24 @@ def classify(
                 result.update(priority=0, priority_reason="no_human_attention_required", attention_since=None,
                               waiting_seconds=0)
     elif previous.get("bucket") in {"awaiting_human", "human_active"} and not resolved_cycle:
-        # Reading, replying and source reconciliation never release a human case.
-        result["bucket"] = "awaiting_human"
+        version = state.get("crm_control_version")
+        provisional = (
+            previous.get("bucket") == "awaiting_human"
+            and (
+                previous.get("priority_reason") == "no_human_attention_required"
+                or "missing_is_paused_conservative_attention" in previous.get("data_quality_warnings", [])
+            )
+            and crm
+            and phase == "ai"
+            and state.get("is_paused") is False
+            and type(version) is int and version == 0
+            and not state.get("crm_control_owner")
+            and not chatwoot and not handoff and not handoffs and not humans
+        )
+        # The first source snapshot may contain messages before control state is available.
+        # An untouched AI conversation can clear that provisional inbox entry.
+        if not provisional:
+            result["bucket"] = "awaiting_human"
     result["in_human_inbox"] = result["bucket"] in {"awaiting_human", "human_active"} and not result.get("inbox_release")
     if not result["in_human_inbox"] or not paused:
         result["pending_handoff_at"] = None
