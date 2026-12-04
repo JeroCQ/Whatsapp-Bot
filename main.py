@@ -636,22 +636,30 @@ def catalog_link_for_whatsapp(file_id: str, link: str) -> str:
     try:
         response = requests.head(link, timeout=MEDIA_TIMEOUT, allow_redirects=True)
         response.raise_for_status()
-        version = response.headers.get("etag") or response.headers.get("last-modified") or response.headers.get("content-length")
+        return versioned_catalog_link(link, response.headers)
     except requests.exceptions.RequestException as exc:
         print(f"[FILE CATALOG] Could not version catalog link for WhatsApp cache busting: {exc}")
-        version = str(int(time.time()))
+        return versioned_catalog_link(link, {})
+
+
+def versioned_catalog_link(link, headers):
+    version = headers.get("etag") or headers.get("last-modified") or headers.get("content-length")
     parts = urlsplit(link)
     query = dict(parse_qsl(parts.query, keep_blank_values=True))
     query["v"] = str(version or int(time.time()))
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
-def current_catalog_for_whatsapp(catalog_id: str = "catalogo_pdf") -> tuple[str, str, str, str] | None:
+def current_catalog_for_whatsapp(catalog_id: str = "catalogo_pdf", *, carousel_image=False) -> tuple[str, str, str, str] | None:
     """Find this deployment's active PDF/image catalog from public Storage metadata."""
-    for extension, expected_content_type, media_type in CATALOG_FORMATS:
+    formats = CATALOG_FORMATS
+    if carousel_image:
+        formats = sorted((entry for entry in formats if entry[2] == "image"), key=lambda entry: entry[0] != "png")
+    for extension, expected_content_type, media_type in formats:
         link = config.catalog_public_url(extension=extension, catalog_id=catalog_id)
         try:
-            response = requests.head(link, timeout=MEDIA_TIMEOUT, allow_redirects=True)
+            response = requests.head(link, timeout=(2, 3) if carousel_image else MEDIA_TIMEOUT,
+                                     allow_redirects=not carousel_image)
         except requests.exceptions.RequestException:
             continue
         if not 200 <= response.status_code < 300:
@@ -660,6 +668,8 @@ def current_catalog_for_whatsapp(catalog_id: str = "catalogo_pdf") -> tuple[str,
         if content_type != expected_content_type:
             print("[FILE CATALOG] Stored catalog has an unexpected content type")
             return None
+        if carousel_image:
+            link = versioned_catalog_link(link, response.headers)
         return link, content_type, media_type, extension
     return None
 
@@ -744,7 +754,10 @@ def send_presaved_file(to_number: str, file_id: str, *, raise_on_failure: bool =
             media_reference = {"id": media_id}
     caption = item.default_caption
     if file_id.startswith("catalogo_") and media_type == "image" and display_filename:
-        caption = os.path.splitext(display_filename)[0]
+        policy = load_business_policy(config.BUSINESS_ID)
+        caption = None if policy.photo_portfolio_carousel and file_id in active_photo_portfolio(
+            FILE_CATALOG, policy.primary_catalog_id,
+        ) else os.path.splitext(display_filename)[0]
     if caption and media_type in {"document", "image", "video"}:
         media_reference["caption"] = caption
     if display_filename and media_type == "document":
@@ -786,12 +799,61 @@ def deliver_presaved_file(to_number: str, file_id: str) -> tuple[bool, CatalogDe
             f"error_type={type(exc).__name__} detail={technical}"
         )
         traceback.print_exc()
-        rejected = isinstance(exc, FileDeliveryError) or (
-            isinstance(exc, ProviderError) and exc.operation == "send_catalog" and (
-                exc.confirmed_not_sent or (exc.status is not None and 400 <= exc.status < 500)
-            )
+        return False, catalog_delivery_failure(file_id, exc)
+
+
+def catalog_delivery_failure(label, error):
+    rejected = isinstance(error, FileDeliveryError) or (
+        isinstance(error, ProviderError) and error.operation == "send_catalog" and (
+            error.confirmed_not_sent or (error.status is not None and 400 <= error.status < 500)
         )
-        return False, CatalogDeliveryFailure(f"{file_id}: {type(exc).__name__}: {technical}", rejected)
+    )
+    detail = sanitize_text(error, (config.WA_TOKEN, config.SUPABASE_KEY))
+    return CatalogDeliveryFailure(f"{label}: {type(error).__name__}: {detail}", rejected)
+
+
+_PHOTO_PORTFOLIO_TEXT = "Te comparto el portafolio en fotos 💗"
+
+
+def deliver_photo_carousel(phone, file_ids):
+    """Send the selected public catalog pages as one in-window WhatsApp message."""
+    update_trace(provider_message_id="")
+    try:
+        if not 2 <= len(file_ids) <= 10:
+            raise FileDeliveryError("portfolio_carousel_card_count_invalid")
+        cards = []
+        for index, file_id in enumerate(file_ids):
+            asset = current_catalog_for_whatsapp(file_id, carousel_image=True)
+            if asset is None or urlsplit(asset[0]).scheme != "https":
+                raise FileDeliveryError(f"portfolio_image_not_available catalog_id={file_id}")
+            link = asset[0]
+            cards.append({
+                "card_index": index, "type": "cta_url",
+                "header": {"type": "image", "image": {"link": link}},
+                "action": {"name": "cta_url", "parameters": {"display_text": "Ver ficha", "url": link}},
+            })
+        if not meta_window_is_open(current_trace().get("meta_window_expires_at")):
+            raise ProviderError("meta", "window_validation", 400, message="portfolio_customer_window_closed")
+        payload = {
+            "messaging_product": "whatsapp", "recipient_type": "individual", **whatsapp_recipient_fields(phone),
+            "type": "interactive", "interactive": {
+                "type": "carousel", "body": {"text": _PHOTO_PORTFOLIO_TEXT}, "action": {"cards": cards},
+            },
+        }
+        url = f"https://graph.facebook.com/v23.0/{config.WA_PHONE_NUMBER_ID}/messages"
+        headers = {"Authorization": f"Bearer {config.WA_TOKEN}", "Content-Type": "application/json"}
+        with automatic_send_gate(config, get_control_store, phone, payload):
+            if uses_crm(config):
+                payload["biz_opaque_callback_data"] = current_trace()["crm_reserved_attempt"]
+            response = post(url, headers=headers, json=payload)
+            if not 200 <= response.status_code < 300:
+                raise provider_error("meta", "send_catalog", response, (config.WA_TOKEN,))
+            record_provider_message_id(response)
+        return True, None
+    except requests.exceptions.RequestException as error:
+        return False, catalog_delivery_failure("portafolio", provider_transport_error("meta", "send_catalog", error))
+    except (FileDeliveryError, ProviderError) as error:
+        return False, catalog_delivery_failure("portafolio", error)
 
 
 def share_portfolio_fallback(phone: str, failed_files: list[str]) -> bool:
@@ -1767,9 +1829,25 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                 ai_turn.response = "Tu solicitud requiere revisión del equipo. La atención humana sigue pendiente; todavía no he podido confirmar que un asesor la haya recibido."
         primary_delivered = not bool(ai_turn.response)
         is_photo_portfolio = getattr(ai_turn, "photo_portfolio", False)
+        use_carousel = bool(is_photo_portfolio and len(ai_turn.requested_files) >= 2
+                            and load_business_policy(config.BUSINESS_ID).photo_portfolio_carousel)
         delivered_files = []
         file_errors = []
-        if ai_turn.send_files_before_response:
+        carousel_link_shared = False
+        if use_carousel:
+            delivered, failure = deliver_photo_carousel(sender_phone, ai_turn.requested_files)
+            if delivered:
+                delivered_files = list(ai_turn.requested_files)
+                save_message_log(sender_phone, "model", _PHOTO_PORTFOLIO_TEXT)
+            else:
+                file_errors.append(failure)
+                if failure.attachment_rejected:
+                    carousel_link_shared = share_portfolio_fallback(sender_phone, ai_turn.requested_files)
+                else:
+                    # The carousel could already be visible. Let the existing
+                    # outcome-recovery path handle the unsettled provider attempt.
+                    ai_turn.response = ""
+        elif ai_turn.send_files_before_response:
             for file_id in ai_turn.requested_files:
                 delivered, technical_error = deliver_presaved_file(sender_phone, file_id)
                 if delivered:
@@ -1779,13 +1857,14 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                     file_errors.append(technical_error)
                 if not delivered and is_photo_portfolio:
                     break
-        if ai_turn.send_files_before_response and ai_turn.requested_files and not delivered_files:
+        if ((ai_turn.send_files_before_response or use_carousel) and ai_turn.requested_files
+                and not delivered_files and ai_turn.response):
             ai_turn.response = without_unsent_file_claims(ai_turn.response)
         if ai_turn.response:
             send_whatsapp_message(sender_phone, ai_turn.response)
             save_message_log(sender_phone, "model", ai_turn.response)
             primary_delivered = True
-        if not ai_turn.send_files_before_response:
+        if not use_carousel and not ai_turn.send_files_before_response:
             for file_id in ai_turn.requested_files:
                 delivered, technical_error = deliver_presaved_file(sender_phone, file_id)
                 if delivered:
@@ -1798,8 +1877,8 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
         if delivered_files:
             save_message_log(sender_phone, "system", f"Archivos enviados: {', '.join(delivered_files)}")
         failed_files = [file_id for file_id in ai_turn.requested_files if file_id not in delivered_files]
-        shared_fallback = bool(
-            file_errors and all(getattr(error, "attachment_rejected", False) for error in file_errors)
+        shared_fallback = carousel_link_shared or bool(
+            not use_carousel and file_errors and all(getattr(error, "attachment_rejected", False) for error in file_errors)
             and share_portfolio_fallback(sender_phone, failed_files)
         )
         if failed_files:

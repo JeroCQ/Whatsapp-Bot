@@ -1856,6 +1856,55 @@ def test_tanaka_catalog_rejection_shares_link_without_pausing_or_resending_attac
     assert not any(content.startswith("ERROR enviando archivos:") for _, content, _ in observed["logs"])
 
 
+@pytest.mark.parametrize("rejected", [False, True])
+def test_tanaka_portfolio_is_one_carousel_then_one_question(monkeypatch, direct_response_recovery, rejected):
+    _, observed = direct_response_recovery
+    primary = "catalogo_tanaka"
+    photos = ("catalogo_arepas", "catalogo_postres")
+    question = "¿Qué productos te gustaría incluir en tu pedido de hoy?"
+    urls = {photo: f"https://example.test/{photo}.png" for photo in photos}
+    pdf = "https://example.test/catalogo_tanaka.pdf"
+    monkeypatch.setattr(main.config, "BUSINESS_ID", "tanaka")
+    monkeypatch.setattr(main, "uses_crm", lambda *_: False)
+    monkeypatch.setattr(main, "FILE_CATALOG", {
+        **{photo: PresavedFile(photo, "Ficha", "image") for photo in photos},
+        primary: PresavedFile(primary, "PDF", "document", portfolio_photo_ids=photos),
+    })
+    assets = {**{photo: (url, "image/png", "image", "png") for photo, url in urls.items()},
+              primary: (pdf, "application/pdf", "document", "pdf")}
+    monkeypatch.setattr(main, "current_catalog_for_whatsapp", lambda key, **_: assets.get(key))
+    turn = types.SimpleNamespace(response=question, requested_files=list(photos), photo_portfolio=True,
+        send_files_before_response=True, follow_up_message="")
+    monkeypatch.setattr(main, "process_message_logic", lambda *args, **kwargs: turn)
+    monkeypatch.setattr(main, "schedule_follow_up_sequence", lambda *args, **kwargs: None)
+
+    def post(url, **kwargs):
+        payload = kwargs["json"]
+        observed["posts"].append(payload)
+        if payload["type"] == "interactive":
+            assert "/v23.0/" in url
+            if rejected:
+                return Response(400, {"error": {"code": 100, "message": "Unsupported carousel"}})
+        return Response(200, {"messages": [{"id": "wamid.portfolio"}]})
+
+    monkeypatch.setattr(main, "post", post)
+    main.process_whatsapp_message("573001234567", "Cliente sintético", "Quiero ver el catálogo",
+        event_id="synthetic-photo-carousel", customer_message_received_at=main.datetime.now(main.timezone.utc))
+
+    posts = observed["posts"]
+    assert [post["type"] for post in posts] == (["interactive", "text", "text"] if rejected else ["interactive", "text"])
+    carousel = posts[0]["interactive"]
+    assert carousel["type"] == "carousel"
+    cards = carousel["action"]["cards"]
+    assert [card["card_index"] for card in cards] == [0, 1]
+    assert [card["header"]["image"]["link"] for card in cards] == list(urls.values())
+    assert all("body" not in card and card["action"]["parameters"]["display_text"] == "Ver ficha" for card in cards)
+    assert posts[-1]["text"]["body"] == question
+    assert not observed["paused"]
+    if rejected:
+        assert pdf in posts[1]["text"]["body"]
+
+
 @pytest.mark.parametrize("failure,outcome,transport_reason", [
     (requests.exceptions.ReadTimeout("token=never-log-this https://example.invalid/private"), "unknown", "read_timeout_delivery_unknown"),
     (requests.exceptions.ConnectionError("private transport cause"), "unknown", "connection_error_delivery_unknown"),

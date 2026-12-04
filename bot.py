@@ -36,7 +36,7 @@ from gemini_errors import (
 from gemini_runtime import GeminiOperationTimeout, run_gemini
 from webhook_utils import is_simple_greeting
 from commercial_intents import (
-    asks_storefront, b2b_actions, catalog_may_suppress_handoff, human_handoff_reason,
+    asks_storefront, b2b_actions, catalog_may_suppress_handoff, human_handoff_reason, is_terminal_customer_message,
     requests_full_catalog_pdf, requests_general_products, requests_photo_portfolio,
     tanaka_retail_reply, unregistered_presentation_reason,
 )
@@ -185,6 +185,12 @@ _UNVERIFIED_PAYMENT_CLAIM = re.compile(
 )
 _CHECKOUT_LABELS = {"Nombre": "nombre y apellido", "Teléfono": "teléfono de contacto", "Ciudad": "ciudad",
                     "Barrio": "barrio", "Dirección": "dirección", "Documento": "cédula", "Email": "correo"}
+_TANAKA_PORTFOLIO_QUESTION = "¿Qué productos te gustaría incluir en tu pedido de hoy?"
+_TANAKA_CATALOG_NEXT_ACTION = re.compile(
+    r"\b(?:comparte(?:me|nos)?|confirma(?:me|nos)?|envia(?:me|nos)?|indica(?:me|nos)?|dime|cuentame|"
+    r"me confirmas|nos confirmas|me compartes|falta confirmar|pendiente de|"
+    r"gracias por (?:tu compra|tu pedido)|pedido (?:ya )?(?:confirmado|entregado|cancelado))\b"
+)
 
 
 def _payment_text(value):
@@ -451,6 +457,22 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     status_question = bool(_PAYMENT_STATUS_QUESTION.search(payment_text)) and (
         "?" in str(text) or bool(re.match(r"\s*(?:ya\s+)?(?:validaron|verificaron|confirmaron|recibieron|recibiste)\b", payment_text))
     )
+    tanaka_catalog_ids = {primary_catalog, *portfolio} if config.BUSINESS_ID == "tanaka" and pdf_fallback else set()
+    can_close_catalog_reply = (
+        bool(tanaka_catalog_ids) and not is_image and not independent_request and not status_question
+        and payment_status != "pending" and state_record.get("current_state") != "PAYMENT_PENDING"
+        and not is_terminal_customer_message(text)
+        and not re.fullmatch(r"(?:(?:ok|listo|perfecto)[, ]+)?(?:muchas )?gracias(?: por (?:la|tu) (?:ayuda|informacion|atencion))?",
+                             payment_text.strip(" .¿?¡!,"))
+    )
+
+    def with_catalog_question(reply, question):
+        if (can_close_catalog_reply and "?" not in reply and "¿" not in reply
+                and not _TANAKA_CATALOG_NEXT_ACTION.search(_payment_text(reply))
+                and not requests_verified_payment(reply, text)):
+            return f"{reply.rstrip()} {question}".lstrip()
+        return reply
+
     receipt_only_turn = receipt_checkout and not independent_request and ("?" not in str(text) or status_question)
     if has_payment_review:
         system_instruction_with_files += (
@@ -593,24 +615,34 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if (catalog_request_can_be_answered_directly and primary_catalog in available_files
                 and (full_catalog_requested or (not portfolio and general_products))):
             next_step = purchase_type_question if qualification_pending else "¿Qué producto te interesa?"
+            if primary_catalog in tanaka_catalog_ids and not qualification_pending:
+                next_step = with_catalog_question("Aquí tienes el catálogo completo.", _TANAKA_PORTFOLIO_QUESTION)
             return BotTurn(with_hours(next_step), [primary_catalog], send_files_before_response=True,
                            follow_up_message="")
         if (portfolio and catalog_request_can_be_answered_directly
                 and (requests_photo_portfolio(text) or general_products)):
             next_step = purchase_type_question if qualification_pending else "¿Qué producto te interesa?"
-            return BotTurn(with_hours(f"Te comparto el portafolio en fotos. {next_step}"), list(portfolio),
+            reply = f"Te comparto el portafolio en fotos. {next_step}"
+            if tanaka_catalog_ids and not qualification_pending:
+                reply = with_catalog_question("", _TANAKA_PORTFOLIO_QUESTION)
+            return BotTurn(with_hours(reply), list(portfolio), send_files_before_response=bool(tanaka_catalog_ids),
                            follow_up_message=None if pdf_fallback else "", photo_portfolio=True)
         if not is_image and config.BUSINESS_ID == "tanaka":
             reply = tanaka_retail_reply(text, SYSTEM_INSTRUCTION, ad_topic)
             if not reply and ad_topic in {"general", "postres_keto"} and is_simple_greeting(text):
                 reply = tanaka_retail_reply("más información", SYSTEM_INSTRUCTION, ad_topic)
             if reply and portfolio and pdf_fallback and "$" not in reply:
-                return BotTurn(with_hours(reply), list(portfolio), follow_up_message="", photo_portfolio=True)
+                welcome = ("Hola ☺️ Soy Alexandra, asesora de Tanaka Saludable. Qué gusto tenerte por aquí."
+                           if not any(row.get("role") == "model" for row in history) else "")
+                reply = with_catalog_question(welcome, _TANAKA_PORTFOLIO_QUESTION)
+                return BotTurn(with_hours(reply), list(portfolio), send_files_before_response=True,
+                               follow_up_message="", photo_portfolio=True)
             # With photos active, the model chooses the attachment based on the
             # exact variant. A product family can have pictured and unpictured sizes.
             if reply and not (portfolio and pdf_fallback):
                 files = [primary_catalog] if primary_catalog in available_files and not has_successful_file_delivery(phone, primary_catalog) else []
-                return BotTurn(with_hours(reply), files, follow_up_message="", catalog_support_only=True)
+                return BotTurn(with_hours(reply), files, send_files_before_response=bool(files and tanaka_catalog_ids),
+                               follow_up_message="", catalog_support_only=True)
             preapproved_retail_reply = reply
         if not portfolio and not is_image and (not qualification_pending or opening_without_context) and catalog_may_suppress_handoff(text):
             # A direct request for a configured catalog is deterministic. It
@@ -621,8 +653,11 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             if requested_files:
                 operational_event("CATALOG_REQUEST_RESOLVED", phone=phone, stage="DIRECT_RESPONSE",
                                   reason="explicit_catalog_request", result="files_selected")
+                next_step = purchase_type_question if qualification_pending else "¿Qué producto te interesa o qué te gustaría pedir?"
+                if requested_files == [primary_catalog] and primary_catalog in tanaka_catalog_ids and not qualification_pending:
+                    next_step = with_catalog_question("Aquí tienes el catálogo completo.", _TANAKA_PORTFOLIO_QUESTION)
                 return BotTurn(
-                    with_hours(purchase_type_question if qualification_pending else "¿Qué producto te interesa o qué te gustaría pedir?"),
+                    with_hours(next_step),
                     requested_files,
                     send_files_before_response=pdf_fallback or not bool(primary_catalog),
                 )
@@ -813,6 +848,12 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if portfolio and not sending_portfolio:
             extra_images = [file_id for file_id in requested_files if available_files[file_id].media_type == "image"][2:]
             requested_files = [file_id for file_id in requested_files if file_id not in extra_images]
+        tanaka_catalog_attached = bool(requested_files and set(requested_files).issubset(tanaka_catalog_ids))
+        if tanaka_catalog_attached and not trigger_handoff:
+            question = (_TANAKA_PORTFOLIO_QUESTION if sending_portfolio else
+                        "¿Qué producto del catálogo te gustaría pedir?" if primary_catalog in requested_files else
+                        "¿Cuál de estas presentaciones te gustaría pedir?")
+            response_text = with_catalog_question(response_text, question)
         if not requested_files:
             response_text = without_unsent_file_claims(response_text)
         print(
@@ -836,7 +877,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         return BotTurn(
             with_hours(response_text),
             requested_files,
-            bool(ai_data.get("send_files_before_response", False)) or bool(requested_files and promises_file(response_text)),
+            tanaka_catalog_attached or bool(ai_data.get("send_files_before_response", False))
+            or bool(requested_files and promises_file(response_text)),
             follow_up_message,
             follow_up_delay_minutes,
             trigger_handoff,
@@ -852,7 +894,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         print("[ERROR GEMINI] Falló la inferencia con Gemini:" if provider_failure else "[ERROR BOT] Falló el procesamiento de la respuesta:")
         handoff_reason = _record_gemini_failure(e, "message_logic", started_at, phone, provider_failure=provider_failure)
         if provider_failure and preapproved_retail_reply:
-            return BotTurn(with_hours(preapproved_retail_reply), [primary_catalog], follow_up_message="",
+            return BotTurn(with_hours(preapproved_retail_reply), [primary_catalog],
+                           send_files_before_response=primary_catalog in tanaka_catalog_ids, follow_up_message="",
                            catalog_support_only=True)
 
         if not handoffs_enabled:

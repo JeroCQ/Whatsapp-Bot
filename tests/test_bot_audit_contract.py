@@ -74,6 +74,7 @@ def test_new_customer_request_is_not_cancelled_by_historical_delivery(routed_bot
 @pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
 def test_tanaka_photo_portfolio_keeps_complete_pdf_accessible(routed_bot, monkeypatch):
     from file_catalog import PresavedFile
+    from observability import message_trace
 
     route, pauses = routed_bot
     module = route.module
@@ -88,7 +89,14 @@ def test_tanaka_photo_portfolio_keeps_complete_pdf_accessible(routed_bot, monkey
         for message in ("¿Qué productos venden?", "Mándame el portafolio"):
             turn = module.process_message_logic("57300", message)
             assert turn.requested_files == list(photos)
-            assert turn.photo_portfolio
+            assert turn.photo_portfolio and turn.send_files_before_response
+            assert turn.response.count("?") == 1
+            assert module._TANAKA_PORTFOLIO_QUESTION in turn.response
+        with message_trace(ad_topic="general"):
+            turn = module.process_message_logic("57300", "¡Hola! Quiero más información")
+        assert turn.photo_portfolio and turn.send_files_before_response
+        assert turn.response.count("?") == 1
+        assert module._TANAKA_PORTFOLIO_QUESTION in turn.response
         for message in ("¿Qué más tienen?", "Mándame el catálogo completo", "¿Me envías el PDF?"):
             turn = module.process_message_logic("57300", message)
             assert turn.requested_files == [pdf]
@@ -102,6 +110,15 @@ def test_tanaka_photo_portfolio_keeps_complete_pdf_accessible(routed_bot, monkey
     ):
         turn = route(message, {"response": "Respuesta de prueba", "requested_files": selected})
         assert turn.requested_files == (list(photos) if len(selected) > 2 else selected)
+        if selected:
+            assert turn.send_files_before_response and turn.response.count("?") == 1
+    for incoming, reply, questions in (
+        ("Quiero empanadas", "¿Las prefieres de cambray o de plátano maduro?", 1),
+        ("Quiero empanadas", "Confírmame cuántas cajas quieres.", 0),
+        ("Muchas gracias", "Con gusto.", 0),
+    ):
+        turn = route(incoming, {"response": reply, "requested_files": [photos[0]]})
+        assert reply in turn.response and turn.response.count("?") == questions
     turn = route("¿Cuánto cuesta el brownie de 120 g?", {
         "response": "Precio de prueba $99.000",
         "requested_files": [photos[2]],

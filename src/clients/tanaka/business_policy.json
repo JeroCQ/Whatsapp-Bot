@@ -6,6 +6,7 @@
   "follow_up_min_spacing_seconds": 900,
   "primary_catalog_id": "catalogo_tanaka",
   "photo_portfolio_pdf_fallback": true,
+  "photo_portfolio_carousel": true,
   "storefront": "Carrera 10 #47-31, barrio El Troncal, Cali, cerca de la Base Aérea",
   "closed_reply_notice": "El equipo atiende de lunes a sábado, de 9:30 a. m. a 5:30 p. m. Puedo ir adelantando tu consulta por aquí."
 }
