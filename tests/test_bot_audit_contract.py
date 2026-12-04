@@ -143,11 +143,26 @@ def test_tanaka_withholds_unchecked_transfer_total(routed_bot):
     route, pauses = routed_bot
     turn = route("Llevo un yogur de frutos rojos y una arepa de yuca. Pago por transferencia.", {
         "response": "El total de tu compra es $56.500. Por favor envía el comprobante de transferencia.",
+        "checkout_clarification": "¿El yogur lo quieres de 250 ml o de 1.100 ml?",
         "requested_files": [],
         "trigger_handoff": False,
     })
-    assert "$56.500" not in turn.response and "¿Me confirmas" in turn.response
+    assert "¿El yogur lo quieres de 250 ml o de 1.100 ml?" in turn.response
+    assert "$56.500" not in turn.response
     assert not turn.handoff_requested and not pauses
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_explains_size_before_sending_payment(routed_bot):
+    route, pauses = routed_bot
+    turn = route("No entiendo a qué se refiere con presentación", {
+        "response": "El total a pagar es $28.500.",
+        "checkout_clarification": "Las almojábanas vienen en paquetes de 10 o de 20 unidades. Ya elegiste el de 10.",
+        "follow_up_message": "¿Pudiste hacer el pago?",
+        "trigger_handoff": False,
+    })
+    assert "Ya elegiste el de 10" in turn.response and "$28.500" not in turn.response
+    assert not turn.follow_up_message and not pauses
 
 
 @pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)

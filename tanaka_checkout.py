@@ -23,6 +23,14 @@ class RetailCheckout(BaseModel):
 
 MONEY = re.compile(r"\$\s*\d|\b\d[\d.,]*\s*(?:COP|pesos|mil)\b", re.I)
 FINAL_TOTAL = re.compile(rf"\b(?:subtotal|total(?:es)?|a pagar)\b[^$\n]{{0,45}}(?:{MONEY.pattern})", re.I)
+QUOTE_UNAVAILABLE = "Necesito revisar las referencias del catálogo para darte un total correcto."
+PRESENTATION_EXPLANATION = (
+    "Me expliqué mal. Me refiero al peso del producto o a cuántas unidades trae el paquete."
+)
+_UNEXPLAINED_PRESENTATION = re.compile(r"\bpresentacion(?:es)?\b")
+_PRESENTATION_DETAILS = re.compile(r"\b(?:gramos?|g|gr|peso|tamano|porciones?|unidades?|paquetes?)\b")
+_PRESENTATION_CONFUSION = re.compile(r"\b(?:no (?:entiendo|comprendo)|a que se refiere|que (?:quiere decir|significa))\b")
+_PAYMENT_TERMS = re.compile(r"\b(?:pagar|pagaste|comprobante|transferencia|qr|llave bold)\b")
 _PAYMENT_COORDINATES = re.compile(
     r"@bold\w*\b|\b(?:llave(?:\s+(?:bold|de pago))?|(?:numero\s+de\s+)?cuenta(?:\s+de\s+ahorros)?(?:\s+bancolombia)?)"
     r"\s*(?::|es\s+)?[\s*_]*(?:@[a-z0-9_][a-z0-9_.-]+|\d{6,})\b"
@@ -53,6 +61,11 @@ def _cop(value):
 
 def contains_payment_coordinates(reply):
     return bool(_PAYMENT_COORDINATES.search(_normalize(reply)))
+
+
+def asks_what_presentation_means(text):
+    normalized = _normalize(text)
+    return bool(_UNEXPLAINED_PRESENTATION.search(normalized) and _PRESENTATION_CONFUSION.search(normalized))
 
 
 def requests_verified_payment(reply, customer_message):
@@ -93,6 +106,32 @@ def validated_quote(draft, instruction, customer_text, now):
     return quote_and_clarification(draft, instruction, customer_text, now)[0]
 
 
+def order_customer_text(history, current_text):
+    """Use the already loaded order history without reusing evidence from a closed case."""
+    start = max(
+        (i + 1 for i, row in enumerate(history)
+         if row.get("role") == "system" and str(row.get("content") or "").startswith("RESOLVED:")),
+        default=0,
+    )
+    messages = [str(row.get("content") or "") for row in history[start:] if row.get("role") == "user"]
+    return "\n".join([*messages, current_text])
+
+
+def safe_quote_clarification(suggestion, fallback, history):
+    """Allow an explanation while keeping all unverified payment details out of the reply."""
+    suggestion = suggestion.strip() if isinstance(suggestion, str) else ""
+    normalized = _normalize(suggestion)
+    if (not suggestion or len(suggestion) > 360 or MONEY.search(suggestion)
+            or _PAYMENT_TERMS.search(normalized) or requests_verified_payment(suggestion, "")
+            or (_UNEXPLAINED_PRESENTATION.search(normalized) and not _PRESENTATION_DETAILS.search(normalized))):
+        suggestion = fallback
+    last_reply = next((str(row.get("content") or "") for row in reversed(history)
+                       if row.get("role") == "model" and not str(row.get("content") or "").startswith("[Archivo")), "")
+    if _normalize(suggestion).strip(" ¿?¡!.,") == _normalize(last_reply).strip(" ¿?¡!.,"):
+        return PRESENTATION_EXPLANATION
+    return suggestion
+
+
 def quote_and_clarification(draft, instruction, customer_text, now):
     """Build the approved quote or identify the next detail needed to do so."""
     try:
@@ -100,7 +139,7 @@ def quote_and_clarification(draft, instruction, customer_text, now):
     except ValidationError as error:
         if any(item["loc"] == ("destination",) for item in error.errors()):
             return None, "¿Me confirmas la zona de entrega o si prefieres recoger en la sede?"
-        return None, "¿Me confirmas la presentación que quieres pedir para calcular el total?"
+        return None, QUOTE_UNAVAILABLE
     tariff = {name: (category, price) for category, name, price in re.findall(
         r"^\|\s*([^|\n]+?)\s*\|\s*([^|\n]+?)\s*\|\s*\$([\d.]+)\s*\|[^|\n]+\|",
         instruction.split("### Maquila por mayor", 1)[0],
@@ -120,7 +159,7 @@ def quote_and_clarification(draft, instruction, customer_text, now):
         evidence = _normalize(item.evidence)
         if (not row or not evidence or evidence not in evidence_text or item.product in selected
                 or marker not in evidence and not (marker == "fitbono" and "pandebono" in evidence)):
-            return None, "¿Me confirmas la presentación que quieres pedir para calcular el total?"
+            return None, QUOTE_UNAVAILABLE
         selected.add(item.product)
         category, price = row
         eligible_for_discount = eligible_for_discount and category != "COMBOS" and "combo" not in item.product.lower()

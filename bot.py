@@ -44,7 +44,9 @@ from follow_up_policy import load_business_policy, parse_timestamp
 from human_support import human_handoffs_enabled
 from observability import current_trace, operational_event, update_trace
 from tanaka_checkout import (
-    MONEY, RetailCheckout, contains_payment_coordinates, delivery_only_reply, quote_and_clarification, requests_verified_payment,
+    MONEY, PRESENTATION_EXPLANATION, RetailCheckout, asks_what_presentation_means, contains_payment_coordinates,
+    delivery_only_reply, order_customer_text,
+    quote_and_clarification, requests_verified_payment, safe_quote_clarification,
 )
 from database import (
     ensure_bot_only_state,
@@ -156,6 +158,11 @@ class QualifiedPurchaseResponse(BotResponse):
 
 class TanakaCheckoutResponse(BotResponse):
     checkout: RetailCheckout | None = None
+    checkout_clarification: str = Field(
+        default="",
+        description="Si el total no se puede verificar, respuesta breve que explica el peso o las unidades de un producto, "
+                    "conserva lo que el cliente ya eligió y pregunta solo si falta un dato concreto. Sin importes ni pagos.",
+    )
 
 
 class ReceiptCheckoutResponse(QualifiedPurchaseResponse):
@@ -770,13 +777,16 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 _payment_text(text),
             )
             payable = requests_verified_payment(response_text, text)
-            if is_link_checkout and contains_payment_coordinates(response_text):
+            if payable and asks_what_presentation_means(text):
+                response_text = safe_quote_clarification(
+                    ai_data.get("checkout_clarification"), PRESENTATION_EXPLANATION, history,
+                )
+                ai_data["follow_up_message"] = ""
+            elif is_link_checkout and contains_payment_coordinates(response_text):
                 response_text = "El link de pago tiene un recargo del 2,5 %. Confirmemos el importe y el enlace antes de pagar."
                 ai_data["follow_up_message"] = ""
             elif not is_link_checkout and (payable or (checkout and wants_checkout)):
-                customer_text = "\n".join(
-                    str(row.get("content") or "") for row in history[-20:] if row.get("role") == "user"
-                ) + "\n" + text
+                customer_text = order_customer_text(history, text)
                 quote, clarification = quote_and_clarification(checkout, SYSTEM_INSTRUCTION, customer_text, colombia_now)
                 if quote:
                     response_text = quote + ("\n\n" + response_text if response_text and not MONEY.search(response_text) else "")
@@ -785,7 +795,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                                       reason="missing_tariff_or_customer_order_evidence",
                                       result="manual_review" if trigger_handoff else "clarification_requested")
                     response_text = ("Voy a confirmar el importe antes de indicarte cómo pagar."
-                                     if trigger_handoff else clarification)
+                                     if trigger_handoff else safe_quote_clarification(
+                                         ai_data.get("checkout_clarification"), clarification, history))
                     ai_data["follow_up_message"] = ""
 
         # A greeting by itself can never satisfy a handoff rule. Keep this deterministic
