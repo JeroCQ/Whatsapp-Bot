@@ -7,6 +7,7 @@ BUCKETS = {"awaiting_human", "ai_active", "closed"}
 PENDING = {"pending", "reserved", "sending", "unknown", "exhausted"}
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 DELIVERY_RANK = {"accepted": 0, "failed": 1, "delivered": 2, "read": 3}
+CLASSIFICATION_VERSION = 4
 
 
 def timestamp(value: Any) -> datetime:
@@ -163,7 +164,7 @@ def classify(
     attention_rank = int(attention.timestamp() * 1000000) if attention else 999999999999999999
     latest_rank = 999999999999999999 - int(latest.timestamp() * 1000000) if latest else 999999999999999999
     result: dict[str, Any] = {
-        "classification_version": 3,
+        "classification_version": CLASSIFICATION_VERSION,
         "bucket": bucket,
         "attention_since": attention.isoformat() if attention else None,
         "waiting_seconds": seconds,
