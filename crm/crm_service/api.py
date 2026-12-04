@@ -56,6 +56,7 @@ from crm_service.models import (
     now,
 )
 from crm_service.notifications import endpoint_allowed, endpoint_hash, preference, push_config, notice_content, notification_allowed, receipt_valid
+from crm_service.order_context import project_current_order
 from crm_service.payment_reviews import (
     BIGINT_MAX,
     candidate as payment_candidate,
@@ -878,14 +879,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             extras["commercial_history"] = customer_metrics(session, business_id, phone_number)
             present = now()
             extras["commercial_history"]["recent_usage"] = usage_metrics(session, business_id, present - timedelta(days=30), present, phone_number)
+        messages = [serialize_message(m) for m in reversed(rows[:limit])]
+        payment_review = payment_reviews(session, [(business_id, phone_number)]).get((business_id, phone_number))
+        if cursor is None:
+            analysis = extras.get("customer_analysis") or {}
+            customer_data = source.state.get("customer_data") or {}
+            human_context = customer_data.get("_human_context") if isinstance(customer_data, dict) else None
+            bot_order = human_context.get("current_order") if isinstance(human_context, dict) else None
+            saved_order = max(
+                (value for value in (analysis.get("current_order"), bot_order) if isinstance(value, dict)),
+                key=lambda value: timestamp(value.get("updated_at")), default=None,
+            )
+            current_order = project_current_order(messages, saved_order, payment_review)
+            if current_order:
+                extras["customer_analysis"] = {**analysis, "current_order": current_order}
         return {
-            **display(session, principal, source, crm,
-                      payment_review=payment_reviews(session, [(business_id, phone_number)]).get((business_id, phone_number))),
+            **display(session, principal, source, crm, payment_review=payment_review),
             **extras,
             "source_state": source.state,
             "customer": source.customer,
             "handoff_delivery": source.handoff,
-            "messages": [serialize_message(m) for m in reversed(rows[:limit])],
+            "messages": messages,
             "next_cursor": next_cursor,
             "delivery_cursor": encode_cursor({"revision": watermark}, updates_scope, settings),
         }
