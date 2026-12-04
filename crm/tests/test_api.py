@@ -228,6 +228,22 @@ def test_search_name_phone_and_content(client):
     assert client.get("/v1/inbox?search=missing").json()["items"] == []
 
 
+def test_search_ignores_accents_and_punctuation_within_the_selected_scope(client, sessions):
+    from crm_service.models import SourceConversation, SourceMessage
+
+    with sessions.begin() as session:
+        session.get(SourceConversation, ("tanaka", "573001")).name = "Ána Miléna"
+        session.get(SourceMessage, ("tanaka", 1)).content = "Hola 👋 están en Cali ?"
+        session.get(SourceMessage, ("velvet", 1)).content = "¿Están en Cartagena?"
+
+    for search in ("estan en cali?", "ESTAN   CALI", "ana milena", "+573 001"):
+        response = client.get("/v1/inbox", params={"search": search})
+        assert response.status_code == 200
+        assert [(item["business_id"], item["phone_number"]) for item in response.json()["items"]] == [("tanaka", "573001")]
+    assert client.get("/v1/inbox", params={"search": "estan en cartagena"}).json()["items"] == []
+    assert client.get("/v1/inbox", params={"bucket": "ai_active", "search": "estan en cali?"}).json()["items"] == []
+
+
 def test_cursor_is_scoped_and_tamper_proof(client, settings):
     client.headers["Authorization"] = "Bearer " + token(
         settings, profile="admin", allowed_businesses=["tanaka", "memos", "velvet"]

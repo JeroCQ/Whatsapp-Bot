@@ -26,6 +26,7 @@ from crm_service.delivery import (
     serialize_message,
     visible_message_clause,
 )
+from crm_service.inbox_search import inbox_search_clause
 from crm_service.media import (
     LIMITS,
     MAX_UPLOAD_BYTES,
@@ -700,7 +701,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         scope = hashlib.sha256(
             json.dumps(
                 [
-                    "real-message-v3",
+                    "real-message-v3" if not search else "normalized-search-v1",
                     principal.profile,
                     principal.businesses,
                     requested,
@@ -769,23 +770,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             query = query.where(cast(CRMConversation.tags, JSONB).contains([tag]))
         if search:
-            pattern = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            matching = (
-                select(SourceMessage.source_id)
-                .where(
-                    SourceMessage.business_id == SourceConversation.business_id,
-                    SourceMessage.phone_number == SourceConversation.phone_number,
-                    SourceMessage.content.ilike(pattern, escape="\\"),
-                )
-                .exists()
-            )
-            query = query.where(
-                or_(
-                    SourceConversation.name.ilike(pattern, escape="\\"),
-                    SourceConversation.phone_number.ilike(pattern, escape="\\"),
-                    matching,
-                )
-            )
+            query = query.where(inbox_search_clause(search, requested))
         if cursor:
             value = decode_cursor(cursor, scope, settings)
             try:

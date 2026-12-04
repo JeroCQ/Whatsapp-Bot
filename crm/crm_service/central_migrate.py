@@ -62,6 +62,10 @@ def migrate(*, customer_insights=False, promotion_permissions=False, commercial_
             actual = connection.execute(text("SELECT version_num FROM chatty_crm.alembic_version")).scalar_one()
             if actual != target:
                 raise CopyError("Alembic no confirmó la revisión esperada.")
+        if commercial_metrics:
+            from crm_service.inbox_search_indexes import install_inbox_search_indexes
+
+            install_inbox_search_indexes(engine)
     finally:
         engine.dispose()
 
