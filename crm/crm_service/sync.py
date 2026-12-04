@@ -557,7 +557,9 @@ class Synchronizer:
                                      message["role"] == "asesor" and
                                      message["metadata"].get("delivery_status") in {"accepted", "sent", "delivered", "read"}
                                  ))), default=0)
-                if (row and baseline and latest_id > previous_id and result["bucket"] == "human_active"
+                if (row and baseline and latest_id > previous_id and result.get("in_human_inbox")
+                        and source.state.get("crm_control_phase") == "human"
+                        and source.state.get("crm_control_owner")
                         and source.state.get("is_paused") is True):
                     queue_human_analysis(session, business.id, source.phone_number, latest_id, moment)
                     previous_id = latest_id
