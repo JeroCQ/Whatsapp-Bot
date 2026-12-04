@@ -6,7 +6,7 @@ from datetime import timedelta
 from typing import Any, Protocol
 from urllib.parse import urlencode
 
-from sqlalchemy import and_, or_, select, text, true
+from sqlalchemy import or_, select, text, true, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from crm_service.budget import BudgetExhausted, ReadBudget
@@ -158,6 +158,11 @@ class Synchronizer:
                     if not live.value.get("phase"):
                         self.messages(session, business, adapter, budget)
                         live.value = {"phase": 1}
+                    refresh = self.cursor(session, business.id, "provisional_attention_refresh")
+                    if refresh.value.get("classification_version") != CLASSIFICATION_VERSION:
+                        self.queue_provisional_attention(session, business.id)
+                        refresh.value = {"classification_version": CLASSIFICATION_VERSION}
+                        refresh.updated_at = now()
                     pending = session.scalars(
                         select(SourceConversation)
                         .where(
@@ -276,6 +281,29 @@ class Synchronizer:
             session.add(row)
             session.flush()
         return row
+
+    def queue_provisional_attention(self, session: Session, business: str) -> None:
+        # Refresh old inbox entries that contradict an untouched AI control state.
+        # The live sync rereads the contact before classifying it again.
+        source = SourceConversation
+        conversation = CRMConversation
+        session.execute(
+            update(source)
+            .where(
+                source.business_id == business,
+                conversation.business_id == source.business_id,
+                conversation.phone_number == source.phone_number,
+                conversation.classification["classification_version"].as_integer() == 3,
+                conversation.bucket == "awaiting_human",
+                conversation.assigned_to.is_(None),
+                conversation.classification["priority_reason"].as_string() == "no_human_attention_required",
+                source.state["human_support_provider"].as_string() == "crm",
+                source.state["crm_control_phase"].as_string() == "ai",
+                source.state["is_paused"].as_boolean().is_(False),
+                source.state["crm_control_version"].as_string() == "0",
+            )
+            .values(dirty=True)
+        )
 
     def local_timeout(self, session: Session, budget: ReadBudget) -> None:
         milliseconds = max(1, int(budget.timeout_seconds() * 1000))
@@ -463,20 +491,7 @@ class Synchronizer:
         phones: list[str] | None = None,
     ) -> None:
         count = 0
-        classification = CRMConversation.classification
-        version = classification["classification_version"].as_integer()
-        # Recheck only old inbox entries that contradict the source control state.
-        # Reprojecting writes the current version even if real handoff evidence is found.
-        provisional_attention = and_(
-            version == 3,
-            CRMConversation.bucket == "awaiting_human",
-            CRMConversation.assigned_to.is_(None),
-            classification["priority_reason"].as_string() == "no_human_attention_required",
-            SourceConversation.state["human_support_provider"].as_string() == "crm",
-            SourceConversation.state["crm_control_phase"].as_string() == "ai",
-            SourceConversation.state["is_paused"].as_boolean().is_(False),
-            SourceConversation.state["crm_control_version"].as_string() == "0",
-        )
+        version = CRMConversation.classification["classification_version"].as_integer()
         for source in session.scalars(
             select(SourceConversation)
             .outerjoin(
@@ -491,7 +506,6 @@ class Synchronizer:
                     SourceConversation.dirty.is_(True),
                     version.is_(None),
                     version.not_in((3, CLASSIFICATION_VERSION)),
-                    provisional_attention,
                     (SourceConversation.business_id == "memos") & CRMConversation.classification["queue_routing_version"].as_integer().is_distinct_from(QUEUE_ROUTING_VERSION),
                 ),
             )
