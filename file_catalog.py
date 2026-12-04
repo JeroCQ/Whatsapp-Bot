@@ -221,7 +221,7 @@ def load_file_catalog(raw_json: str, variable_name: str = "PRESAVED_FILES_JSON")
 
 
 def catalog_prompt(catalog: dict[str, PresavedFile], *, primary_catalog_id: str = "",
-                   photo_portfolio_pdf_fallback: bool = False) -> str:
+                   photo_portfolio_pdf_fallback: bool = False, offer_photo_portfolio_first: bool = False) -> str:
     """Expose only the configured file choices and their intended use to Gemini."""
     if not catalog:
         return "No hay archivos preguardados configurados. Devuelve requested_files=[] siempre."
@@ -236,8 +236,10 @@ def catalog_prompt(catalog: dict[str, PresavedFile], *, primary_catalog_id: str 
     ]
     portfolio = active_photo_portfolio(catalog, primary_catalog_id)
     if portfolio and photo_portfolio_pdf_fallback:
+        selection = ("Envía el portafolio completo solo si el cliente lo solicita o acepta que se lo muestres"
+                     if offer_photo_portfolio_first else "Para una consulta general incluye el portafolio inicial completo")
         lines.append(
-            f"Para una consulta general incluye el portafolio inicial completo en este orden: "
+            f"{selection}, en este orden: "
             f"{', '.join(portfolio)}. Para una consulta específica, "
             f"envía solo las fichas pertinentes del portafolio si muestran la referencia solicitada. "
             f"Si pide ver más opciones, solicita el catálogo completo/PDF o consulta un producto "
@@ -294,8 +296,9 @@ def merge_managed_catalogs(
 
 
 def extend_system_instruction(base_instruction: str, catalog: dict[str, PresavedFile], *, primary_catalog_id: str = "",
-                              photo_portfolio_pdf_fallback: bool = False) -> str:
+                              photo_portfolio_pdf_fallback: bool = False, offer_photo_portfolio_first: bool = False) -> str:
     """Append file capabilities without editing or replacing the business prompt."""
     file_instructions = catalog_prompt(catalog, primary_catalog_id=primary_catalog_id,
-                                       photo_portfolio_pdf_fallback=photo_portfolio_pdf_fallback)
+                                       photo_portfolio_pdf_fallback=photo_portfolio_pdf_fallback,
+                                       offer_photo_portfolio_first=offer_photo_portfolio_first)
     return f"{base_instruction.rstrip()}\n\n{file_instructions}\n"

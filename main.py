@@ -1930,8 +1930,7 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                 not_before = None
             plan = follow_up_plan(ai_turn.response, delivered_files, ai_turn.follow_up_message,
                                   customer_message=message_body, state=new_state, handoff_requested=getattr(ai_turn, "handoff_requested", False),
-                                  not_before=not_before, business_id=config.BUSINESS_ID,
-                                  contextual_close_only=bool(getattr(ai_turn, "photo_portfolio", False)))
+                                  not_before=not_before, business_id=config.BUSINESS_ID)
             if plan is None:
                 operational_event("FOLLOW_UP_SKIPPED", phone=sender_phone, stage="DECISION",
                                   reason=follow_up_suppression_reason(message_body, state=new_state,

@@ -20,6 +20,61 @@ def asks_storefront(text: str) -> bool:
     return bool(_STORE_QUESTION.fullmatch(_normal(text).strip(" .¿?¡!,")))
 
 
+TANAKA_PRODUCTS_OFFER = "¿Te gustaría ver nuestros productos?"
+TANAKA_PORTFOLIO_REMINDER = "¿Te gustaría que te comparta el portafolio en fotos?"
+TANAKA_PORTFOLIO_NEXT_STEP = "¿Te ayudo a armar tu pedido saludable?"
+TANAKA_PORTFOLIO_TODAY = "¿Te ayudo a armar tu pedido saludable y revisamos si hay entrega para hoy?"
+
+
+def tanaka_cali_question(text: str) -> bool:
+    return bool(re.fullmatch(
+        r"(?:(?:hola+|buenas(?: tardes)?|buenos dias)[\s,!]+)?(?:(?:ustedes|tanaka)\s+)?"
+        r"(?:estan|esta|queda[n]?|se encuentran)(?: ubicad[oa]s?)? en (?:santiago de )?cali",
+        _normal(text).strip(" .¿?¡!,"),
+    ))
+
+
+def tanaka_generic_intro(text: str) -> bool:
+    """An unqualified greeting or ad opener does not request an attachment."""
+    return bool(re.fullmatch(
+        r"(?:(?:hola+|buenas(?: tardes| noches)?|buenos dias)[\s,!]+)?"
+        r"(?:(?:quiero|quisiera|me gustaria (?:recibir|tener)|deseo)\s+)?(?:mas\s+)?(?:informacion|info)"
+        r"(?:\s+por favor)?|hola+|buenas(?: tardes| noches)?|buenos dias",
+        _normal(text).strip(" .¿?¡!,"),
+    ))
+
+
+def tanaka_portfolio_answer(text: str, history: list[dict]) -> bool | None:
+    """Interpret a short answer only when it addresses the last portfolio offer."""
+    answer = _normal(text).strip(" .¿?¡!,")
+    last_inbound = history[-1] if history else {}
+    if last_inbound.get("role") == "user" and answer == _normal(last_inbound.get("content")).strip(" .¿?¡!,"):
+        history = history[:-1]
+    previous = next((row for row in reversed(history) if row.get("role") in {"user", "model", "asesor"}), {})
+    if previous.get("role") != "model" or not (previous.get("content") or "").strip().endswith(
+        (TANAKA_PRODUCTS_OFFER, TANAKA_PORTFOLIO_REMINDER),
+    ):
+        return None
+    if re.fullmatch(r"no(?:[,\s]+(?:gracias|por ahora))?", answer):
+        return False
+    if answer not in {"", "gracias"} and re.fullmatch(
+        r"(?:(?:si(?: quiero| me interesa)?|claro(?: que si)?|dale|de una|por favor|listo|bueno)(?:[\s,]+|$))?"
+        r"(?:(?:envia|manda|muestra|comparte|pasa)me(?:l[oa]s?)?(?:[\s,]+|$))?"
+        r"(?:(?:porfa(?:vor)?|por favor)(?:[\s,]+|$))?(?:gracias)?", answer,
+    ):
+        return True
+    return None
+
+
+def requests_tanaka_product_photos(text: str) -> bool:
+    return bool(re.fullmatch(
+        r"(?:(?:hola+|buenas)[\s,!]+)?(?:(?:me |puedes |me puedes )?(?:envia\w*|manda\w*|muestra\w*|comparte\w*)|"
+        r"(?:quiero|quisiera) ver)\s+(?:(?:las?|los)\s+)?"
+        r"(?:fotos(?: del (?:catalogo|portafolio))?|(?:lista de )?(?:productos|precios))(?:\s+por favor)?",
+        _normal(text).strip(" .¿?¡!,"),
+    ))
+
+
 def ad_topic(referral) -> str:
     """Use only a known topic from the signed Meta referral, never copy ad text into a prompt."""
     if not isinstance(referral, dict) or referral.get("source_type") != "ad":
@@ -132,10 +187,7 @@ _LEGACY_CATALOG_FOLLOW_UP_MESSAGE = (
     "¿Viste alguna opción que te gustara? Dime si prefieres panadería o postres "
     "y te recomiendo dos opciones con precio 😊"
 )
-_TANAKA_DISCOVERY_FOLLOW_UP = (
-    "Si todavía estás mirando opciones, con gusto te ayudo a elegir. 😊",
-    "¿Se te antoja algo dulce listo para comer o prefieres ideas para un desayuno rápido?",
-)
+_TANAKA_DISCOVERY_FOLLOW_UP = "¿Se te antoja algo dulce listo para comer o prefieres algo para el desayuno? 😊"
 _TANAKA_AREPA_FOLLOW_UP = "Para acompañar los FitBonos, ¿te provoca más una arepa de yuca o de plátano maduro? 😊"
 _TANAKA_PAYMENT_PENDING = re.compile(
     r"\b(?:tu total es|total (?:del pedido|a pagar|de tu compra)|total\s*:\s*\$|"
@@ -152,6 +204,7 @@ _TANAKA_CHECKOUT_DETAIL = re.compile(
 )
 TANAKA_CONTEXTUAL_CLOSE_MINUTES = 235
 TANAKA_COMMERCIAL_WINDOW_MINUTES = 240
+TANAKA_REMINDER_MINUTES = 120
 
 
 def tanaka_contextual_close_only(stage="CATALOG_SENT") -> FollowUpPlan:
@@ -174,7 +227,7 @@ def follow_up_delivery_text(message: str, *, business_id: str, stage: str, attem
         return ""
     if stage in {"FIRST_RESPONSE", "CATALOG_SENT"}:
         if attempt == 2:
-            return _TANAKA_AREPA_FOLLOW_UP if message == _TANAKA_AREPA_FOLLOW_UP else _TANAKA_DISCOVERY_FOLLOW_UP[1]
+            return _TANAKA_AREPA_FOLLOW_UP if message == _TANAKA_AREPA_FOLLOW_UP else _TANAKA_DISCOVERY_FOLLOW_UP
         return ""
     return message
 
@@ -234,7 +287,7 @@ def follow_up_suppression_reason(customer_message="", *, state=None, handoff_req
 def follow_up_preference_patch(text, state):
     """Keep explicit contact decisions across acknowledgements and worker restarts."""
     normalized = _normal(text)
-    if re.search(r"\bno\s+gracias\b|\bno\s+me\s+interesa\b", normalized):
+    if re.search(r"\bno[,\s]+gracias\b|\bno\s+me\s+interesa\b", normalized):
         return {"follow_up_suppressed": True, "follow_up_suppression_reason": "customer_rejected"}
     if normalized.strip(" ¡!¿?.,") in {"hasta luego", "chao", "adios"}:
         return {"follow_up_suppressed": True, "follow_up_suppression_reason": "conversation_closed"}
@@ -319,7 +372,7 @@ def unregistered_presentation_reason(text, approved_instruction):
     return None
 
 
-def follow_up_plan(response: str, requested_files: list[str], model_message: str | None = None, *, customer_message="", state=None, handoff_requested=False, not_before=None, business_id="", contextual_close_only=False) -> FollowUpPlan | None:
+def follow_up_plan(response: str, requested_files: list[str], model_message: str | None = None, *, customer_message="", state=None, handoff_requested=False, not_before=None, business_id="") -> FollowUpPlan | None:
     """Choose a stage while keeping business-authored text or neutral defaults."""
     if follow_up_suppression_reason(customer_message, state=state, handoff_requested=handoff_requested, model_message=model_message):
         return None
@@ -331,21 +384,21 @@ def follow_up_plan(response: str, requested_files: list[str], model_message: str
     if business_id == "tanaka":
         if (state or {}).get("current_state") == "PAYMENT_PENDING" or _TANAKA_PAYMENT_PENDING.search(text):
             message = model_message or "¿Te ayudo a dejar tu pedido listo? Si ya tienes el comprobante, puedes enviarlo por aquí. 😊"
-            return FollowUpPlan("PAYMENT_PENDING", (45,), (message,))
+            return FollowUpPlan("PAYMENT_PENDING", (TANAKA_REMINDER_MINUTES,), (message,))
         if _TANAKA_CHECKOUT_DETAIL.search(text):
-            message = model_message or "Si quieres continuar con tu pedido, puedes enviarme el dato que quedó pendiente. 😊"
-            return FollowUpPlan("INCOMPLETE_INTENT", (45,), (message,))
-        if requested_files and contextual_close_only:
-            return tanaka_contextual_close_only()
+            message = model_message or "¿Te ayudo a completar el dato que falta para tu pedido? 😊"
+            return FollowUpPlan("INCOMPLETE_INTENT", (TANAKA_REMINDER_MINUTES,), (message,))
+        if response.strip().endswith(TANAKA_PRODUCTS_OFFER):
+            return FollowUpPlan("FIRST_RESPONSE", (TANAKA_REMINDER_MINUTES,), (TANAKA_PORTFOLIO_REMINDER,))
         interest = _normal(customer_message)
-        second_message = _TANAKA_DISCOVERY_FOLLOW_UP[1]
+        reminder = ("¿Algún producto del portafolio te llamó la atención? 😊" if requested_files else _TANAKA_DISCOVERY_FOLLOW_UP)
         if re.search(r"\barepas?\b", interest) and re.search(r"\b(?:fitbonos?|pandebonos?)\b", interest):
-            second_message = _TANAKA_AREPA_FOLLOW_UP
+            reminder = _TANAKA_AREPA_FOLLOW_UP
         return FollowUpPlan(
             "CATALOG_SENT" if requested_files else "FIRST_RESPONSE",
-            (30, 180, TANAKA_CONTEXTUAL_CLOSE_MINUTES),
-            (model_message or _TANAKA_DISCOVERY_FOLLOW_UP[0], second_message, ""),
-            contextual_close_attempt=3,
+            (TANAKA_REMINDER_MINUTES, TANAKA_CONTEXTUAL_CLOSE_MINUTES),
+            (model_message or reminder, ""),
+            contextual_close_attempt=2,
         )
     payment_pending = re.search(r"\b(comprobante|transferencia|pago|metodo de pago|total (?:es|de))\b", text)
     if requested_files:
@@ -364,7 +417,7 @@ def follow_up_plan(response: str, requested_files: list[str], model_message: str
 def is_terminal_customer_message(text: str) -> bool:
     """Recognize explicit opt-out/rejection and sale-completion signals."""
     return bool(re.search(
-        r"\b(no\s+gracias|no\s+me\s+interesa|no\s+(?:me\s+)?(?:escriban|contacten)|"
+        r"\b(no[,\s]+gracias|no\s+me\s+interesa|no\s+(?:me\s+)?(?:escriban|contacten)|"
         r"deja\s+de\s+(?:escribir|contactar)|(?:ya\s+)?pague|pago\s+realizado|"
         r"(?:envio|adjunto|mando|comparto).{0,20}comprobante|hice\s+la\s+transferencia|pedido\s+confirmado|"
         r"compra\s+confirmada|venta\s+cerrada)\b",

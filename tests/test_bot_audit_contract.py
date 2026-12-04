@@ -67,6 +67,9 @@ def test_new_customer_request_is_not_cancelled_by_historical_delivery(routed_bot
     monkeypatch.setattr(route.module, "has_successful_file_delivery", lambda *_: True)
     turn = route(question, {"response": "Te comparto nuestro catálogo. ¿Qué producto te interesa?",
                             "requested_files": [identity], "trigger_handoff": False})
+    if route.module.config.BUSINESS_ID == "tanaka" and question == "Qué productos tienes?":
+        assert not turn.requested_files and turn.response.endswith(route.module.TANAKA_PRODUCTS_OFFER)
+        return
     assert turn.requested_files == [identity]
     assert turn.send_files_before_response
 
@@ -85,18 +88,27 @@ def test_tanaka_photo_portfolio_keeps_complete_pdf_accessible(routed_bot, monkey
     module.FILE_CATALOG.update({file_id: PresavedFile(file_id, file_id, "image") for file_id in photos})
 
     with monkeypatch.context() as patch:
-        patch.setattr(module, "_call_gemini", lambda *a: pytest.fail("An explicit portfolio request needs no inference"))
-        for message in ("¿Qué productos venden?", "Mándame el portafolio"):
+        patch.setattr(module, "_call_gemini", lambda *a: pytest.fail("This commercial flow needs no inference"))
+        for message in ("Holaaa 👋", "¿Qué productos venden?"):
+            turn = module.process_message_logic("57300", message)
+            assert not turn.requested_files and turn.response.endswith(module.TANAKA_PRODUCTS_OFFER)
+        for message in ("Mándame el portafolio", "¿Me envías las fotos?"):
             turn = module.process_message_logic("57300", message)
             assert turn.requested_files == list(photos)
             assert turn.photo_portfolio and turn.send_files_before_response
             assert turn.response.count("?") == 1
-            assert module._TANAKA_PORTFOLIO_QUESTION in turn.response
+            assert turn.response in {module.TANAKA_PORTFOLIO_NEXT_STEP, module.TANAKA_PORTFOLIO_TODAY}
         with message_trace(ad_topic="general"):
             turn = module.process_message_logic("57300", "¡Hola! Quiero más información")
-        assert turn.photo_portfolio and turn.send_files_before_response
-        assert turn.response.count("?") == 1
-        assert module._TANAKA_PORTFOLIO_QUESTION in turn.response
+        assert not turn.requested_files and turn.response.endswith(module.TANAKA_PRODUCTS_OFFER)
+        patch.setattr(module, "get_message_logs", lambda *_args, **_kwargs: [
+            {"role": "model", "content": turn.response}, {"role": "user", "content": "Sí, porfa"},
+        ])
+        accepted = module.process_message_logic("57300", "Sí, porfa")
+        assert accepted.requested_files == list(photos) and accepted.send_files_before_response
+        assert accepted.follow_up_message is None and accepted.response.endswith("?")
+        location = module.process_message_logic("57300", "Hola 👋 están en Cali?")
+        assert location.response == "Estamos en Cali, ¿y tú?" and not location.requested_files
         for message in ("¿Qué más tienen?", "Mándame el catálogo completo", "¿Me envías el PDF?"):
             turn = module.process_message_logic("57300", message)
             assert turn.requested_files == [pdf]
@@ -252,7 +264,7 @@ def test_text_generation_uses_runtime_http_options_for_each_brand(routed_bot, mo
     http_options = genai_types.HttpOptions(timeout=12_000)
     monkeypatch.setattr(module, "_call_gemini", lambda operation, call: call(http_options))
 
-    turn = module.process_message_logic("57300", "Hola")
+    turn = module.process_message_logic("57300", "Quiero saber cómo se conservan")
 
     assert turn.response == "Respuesta sintética"
     assert calls[0]["model"] == "gemini-flash-latest"

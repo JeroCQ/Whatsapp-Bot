@@ -6,12 +6,15 @@ import pytest
 
 from commercial_intents import (
     DEFAULT_CATALOG_FOLLOW_UP_MESSAGE,
+    TANAKA_PRODUCTS_OFFER,
+    TANAKA_PORTFOLIO_REMINDER,
     b2b_actions,
     b2b_reason,
     follow_up_delivery_text,
     follow_up_plan,
     is_terminal_customer_message,
     normalize_follow_up_message,
+    tanaka_portfolio_answer,
 )
 from follow_up_policy import resolve_follow_up_schedule
 from queue_client import follow_up_delay_seconds
@@ -102,34 +105,43 @@ def test_incomplete_and_payment_stages_use_aggressive_cadences_and_context():
     assert payment.delays_minutes == (8, 30, 120)
 
 
-def test_tanaka_reminders_vary_the_copy_and_limit_checkout_repeats():
+def test_tanaka_reminder_is_due_after_two_hours_and_limits_checkout_repeats():
     first = "¿Te ayudo a elegir según lo que buscas?"
     plan = follow_up_plan("Te comparto las opciones", ["catalogo_tanaka"], first, business_id="tanaka")
-    assert plan.delays_minutes == (30, 180, 235)
+    assert plan.delays_minutes == (120, 235)
     assert plan.messages[0] == first
-    assert plan.contextual_close_attempt == 3 and plan.messages[2] == ""
-    assert follow_up_delivery_text(first, business_id="tanaka", stage=plan.stage, attempt=2) == plan.messages[1]
+    assert plan.contextual_close_attempt == 2 and plan.messages[1] == ""
     assert follow_up_delivery_text(first, business_id="tanaka", stage=plan.stage, attempt=3) == ""
     assert follow_up_delivery_text(first, business_id="tanaka", stage=plan.stage, attempt=4) == ""
     assert follow_up_delivery_text(first, business_id="velvet", stage=plan.stage, attempt=2) == first
     incomplete = follow_up_plan("¿Me confirmas el barrio?", [], first, business_id="tanaka")
     payment = follow_up_plan("Tu total es $32.000. ¿Cómo deseas pagar?", ["catalogo_tanaka"], business_id="tanaka")
-    assert incomplete.stage == "INCOMPLETE_INTENT" and incomplete.delays_minutes == (45,)
-    assert payment.stage == "PAYMENT_PENDING" and payment.delays_minutes == (45,)
+    assert incomplete.stage == "INCOMPLETE_INTENT" and incomplete.delays_minutes == (120,)
+    assert payment.stage == "PAYMENT_PENDING" and payment.delays_minutes == (120,)
     assert follow_up_delivery_text(first, business_id="tanaka", stage=payment.stage, attempt=2) == ""
     assert follow_up_plan("Te comparto el catálogo", ["catalogo_tanaka"], "", business_id="tanaka") is None
 
 
-def test_contextual_close_replaces_legacy_third_attempt_and_stays_inside_four_hours():
-    portfolio = follow_up_plan("Te comparto el portafolio en fotos", ["catalogo_tanaka"],
-                               business_id="tanaka", contextual_close_only=True)
-    assert portfolio.contextual_close_attempt == 1
+def test_portfolio_reminder_and_contextual_close_stay_inside_four_hours():
+    portfolio = follow_up_plan("¿Te ayudo a armar tu pedido saludable?", ["catalogo_tanaka"], business_id="tanaka")
+    assert portfolio.contextual_close_attempt == 2
     colombia = ZoneInfo("America/Bogota")
     inbound = datetime(2026, 12, 1, 9, 0, tzinfo=colombia)
     eligible = resolve_follow_up_schedule(portfolio, inbound, inbound + timedelta(hours=4), business_id="tanaka")
-    assert len(eligible) == 1 and eligible[0].send_at == inbound + timedelta(minutes=235)
+    assert [item.send_at for item in eligible] == [inbound + timedelta(minutes=120), inbound + timedelta(minutes=235)]
     evening = inbound.replace(hour=15)
-    assert resolve_follow_up_schedule(portfolio, evening, evening + timedelta(hours=4), business_id="tanaka") == []
+    eligible = resolve_follow_up_schedule(portfolio, evening, evening + timedelta(hours=4), business_id="tanaka")
+    assert len(eligible) == 1 and eligible[0].send_at == evening + timedelta(hours=2)
+
+
+def test_tanaka_opening_reminds_once_and_a_yes_needs_the_portfolio_offer():
+    plan = follow_up_plan(TANAKA_PRODUCTS_OFFER, [], business_id="tanaka")
+    assert plan.delays_minutes == (120,) and plan.messages == (TANAKA_PORTFOLIO_REMINDER,)
+    offer = {"role": "model", "content": TANAKA_PRODUCTS_OFFER}
+    assert tanaka_portfolio_answer("Sí, porfa", [offer]) is True
+    assert tanaka_portfolio_answer("No, gracias", [offer]) is False
+    assert tanaka_portfolio_answer("Sí", [{"role": "model", "content": "¿Pagas por transferencia?"}]) is None
+    assert follow_up_plan(TANAKA_PRODUCTS_OFFER, [], customer_message="No, gracias", business_id="tanaka") is None
 
 
 def test_tanaka_product_choice_keeps_varied_follow_ups_without_late_messages():
@@ -139,14 +151,12 @@ def test_tanaka_product_choice_keeps_varied_follow_ups_without_late_messages():
         customer_message="¡Hola! Quiero pedir pandebonos y arepas.", business_id="tanaka",
     )
     assert plan.stage == "FIRST_RESPONSE"
-    assert plan.delays_minutes == (30, 180, 235)
+    assert plan.delays_minutes == (120, 235)
     assert plan.messages[0] == "¿Te ayudo a elegir la presentación?"
-    assert "acompañar los FitBonos" in plan.messages[1]
-    assert follow_up_delivery_text(plan.messages[1], business_id="tanaka", stage=plan.stage, attempt=2) == plan.messages[1]
     colombia = ZoneInfo("America/Bogota")
     inbound = datetime(2026, 12, 2, 15, 36, tzinfo=colombia)
     scheduled = resolve_follow_up_schedule(plan, inbound, inbound + timedelta(hours=4), business_id="tanaka")
-    assert len(scheduled) == 1 and scheduled[0].send_at == inbound + timedelta(minutes=30)
+    assert len(scheduled) == 1 and scheduled[0].send_at == inbound + timedelta(hours=2)
 
 
 def test_deferred_delivery_is_resumed_at_next_service_opening():
