@@ -24,6 +24,8 @@ from file_catalog import (
     promises_file,
     without_unsent_file_claims,
 )
+from conversation_quality import contextual_question, conversational_messages, friction_signal, review_conversation_reply
+from commercial_intents import is_terminal_customer_message
 from conversation_summary import compact_order_summary, merge_customer_facts, supplied_customer_facts
 from gemini_errors import (
     GeminiResponseError,
@@ -410,15 +412,17 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         save_message_log(phone, "user", user_input_to_log)
 
     # Recuperar el historial
-    history = get_message_logs(phone, limit=50)
+    history = get_message_logs(phone, limit=50, reply_context=True)
+    checkout_facts = supplied_customer_facts(history)
+    known_facts = {key: value["value"] for key, value in checkout_facts.items()}
     remembered_data = dict(state_record.get("customer_data") or {})
-    remembered_data = merge_customer_facts(remembered_data, supplied_customer_facts(history))
+    remembered_data = merge_customer_facts(remembered_data, checkout_facts)
     handoff_context = remembered_data.get("_human_context") or {}
     remembered_order = compact_order_summary(history)
     if remembered_order == "Sin productos confirmados todavía":
         remembered_order = state_record.get("order_summary") or remembered_order
     update_conversation_memory(phone, remembered_data, remembered_order)
-    context_json = serialize_untrusted_messages(history)
+    context_json = serialize_untrusted_messages(conversational_messages(history))
     current_message_json = serialize_current_message(text)
     colombia_now = datetime.now(ZoneInfo("America/Bogota"))
     colombia_time = colombia_now.strftime("%A %Y-%m-%d, %H:%M")
@@ -498,6 +502,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     recientes del cliente y asesor. No reinicies el saludo, la venta ni la recolección
     de datos si el caso sigue en curso. Los mensajes nuevos y explícitos prevalecen
     sobre los resúmenes guardados. Una cotización o foto de pago requiere confirmación.
+    Si el asesor coordinó efectivo contraentrega, conserva esa modalidad y sigue con
+    el pedido existente. Pide únicamente el dato de entrega que falte. Si el cliente
+    solo aporta un dato solicitado, reconócelo y continúa con el siguiente pendiente.
 
     Indicaciones estrictas de este turno actual:
     - Fecha y hora local actual en Colombia: {colombia_time}.
@@ -740,6 +747,15 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                                if file_id in deterministic_files or not has_successful_file_delivery(phone, file_id)]
         if not requested_files:
             response_text = without_unsent_file_claims(response_text)
+        if (not is_image and not trigger_handoff and not has_payment_review
+                and not independent_request and not is_terminal_customer_message(text)):
+            response_text, flags = review_conversation_reply(text, response_text, history, known_facts)
+            if flags:
+                ai_data["follow_up_message"] = ""
+                if not response_text and not requested_files and (friction_signal(text) or "?" in text):
+                    response_text = contextual_question(text)
+                operational_event("CONVERSATION_REPLY_REVIEW", phone=phone, stage="DIRECT_RESPONSE",
+                                  reason=".".join(flags), result="reviewed")
         print(
             "[FILE CATALOG] Decision "
             f"available={list(FILE_CATALOG)} requested={requested_files} resend={resend_requested}"
