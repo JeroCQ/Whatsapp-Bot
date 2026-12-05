@@ -239,7 +239,7 @@ def _tanaka_quote_next_step(customer_text, instruction, draft, remembered, phone
         details = _receipt_checkout_reply(fields, known, phone) if destination else ""
         receipt = "Envíame el comprobante por aquí." if "?" in details else "¿Me envías el comprobante por aquí?"
         return "\n".join(part for part in (f"Llave Bold {key[1]}", receipt, details) if part)
-    if model_reply and not MONEY.search(model_reply) and "?" in model_reply:
+    if model_reply and not MONEY.search(model_reply) and not contains_payment_coordinates(model_reply) and "?" in model_reply:
         return model_reply
     return "¿Confirmamos el pedido así?"
 
@@ -419,9 +419,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
 
     # Recuperar el historial
     tanaka = config.BUSINESS_ID == "tanaka"
-    history = get_message_logs(phone, limit=50, reply_context=True) if tanaka else get_message_logs(phone, limit=50)
+    history = get_message_logs(phone, limit=50, reply_context=True)
     active_history = active_order_history(history) if tanaka else history
-    recent_turns = conversational_messages(active_history) if tanaka else history
+    recent_turns = conversational_messages(active_history)
     colombia_now = datetime.now(ZoneInfo("America/Bogota"))
     remembered_data = dict(state_record.get("customer_data") or {})
     remembered_data = merge_customer_facts(remembered_data, supplied_customer_facts(history))
@@ -468,15 +468,14 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         primary_catalog = "catalogo_pdf"
     portfolio = active_photo_portfolio(FILE_CATALOG, primary_catalog)
     pdf_fallback = policy.photo_portfolio_pdf_fallback
-    quality_signal = friction_signal(text) if tanaka and not is_image else ""
+    quality_signal = friction_signal(text) if not is_image else ""
     verified_quote = False
     reply_quality = ()
     current_customer_text = order_customer_text(active_history, text) if tanaka else ""
     confirmed_zone = selected_delivery_zone(current_customer_text, SYSTEM_INSTRUCTION) if tanaka else ""
     if snapshot_current and not confirmed_zone:
         confirmed_zone = snapshot["destination"]
-    current_facts = ({key: item["value"] for key, item in supplied_customer_facts(active_history).items()}
-                     if tanaka else {})
+    current_facts = {key: item["value"] for key, item in supplied_customer_facts(active_history).items()}
     if confirmed_zone == "Valle de Lili":
         current_facts.update(Barrio=confirmed_zone, Ciudad="Cali")
     if tanaka and re.fullmatch(r"\+?\d{8,15}", str(phone)):
@@ -621,6 +620,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     recientes del cliente y asesor. No reinicies el saludo, la venta ni la recolección
     de datos si el caso sigue en curso. Los mensajes nuevos y explícitos prevalecen
     sobre los resúmenes guardados. Una cotización o foto de pago requiere confirmación.
+    Si el asesor coordinó efectivo contraentrega, conserva esa modalidad y sigue con
+    el pedido existente. Pide únicamente el dato de entrega que falte. Si el cliente
+    solo aporta un dato solicitado, reconócelo y continúa con el siguiente pendiente.
 
     Indicaciones estrictas de este turno actual:
     - Fecha y hora local actual en Colombia: {colombia_time}.
@@ -986,7 +988,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             response_text = with_catalog_question(response_text, question)
         if not requested_files:
             response_text = without_unsent_file_claims(response_text)
-        if (tanaka and not is_image and not trigger_handoff and not has_payment_review
+        if (not is_image and not trigger_handoff and not has_payment_review
                 and not is_terminal_customer_message(text) and not independent_request):
             response_text, reply_quality = review_conversation_reply(text, response_text, active_history, current_facts,
                                                                      allow_restatement=verified_quote)
@@ -1001,7 +1003,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                     last_user = next((row.get("content", "") for row in reversed(recent_turns)
                                       if row.get("role") == "user" and row.get("content") != text), "")
                     response_text = contextual_question(text if text.strip(" ¿?") else last_user)
-                operational_event("TANAKA_REPLY_REVIEW", phone=phone, stage="DIRECT_RESPONSE",
+                operational_event("CONVERSATION_REPLY_REVIEW", phone=phone, stage="DIRECT_RESPONSE",
                                   reason=".".join(reply_quality), result="human_review" if trigger_handoff else "reviewed")
         print(
             "[FILE CATALOG] Decision "

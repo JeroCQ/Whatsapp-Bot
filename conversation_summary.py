@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from crm.crm_service.checkout_facts import contextual_checkout_facts
+
 
 _FIELD_PATTERNS = {
     "Nombre": re.compile(r"\b(?:nombre(?:\s+y\s+apellidos?)?\s*(?:es |[:=-]\s*)|me llamo\s+)([^\n,;]{3,80})", re.I),
@@ -28,7 +30,7 @@ def supplied_customer_data(messages: list[dict]) -> dict[str, str]:
 
 
 def supplied_customer_facts(messages: list[dict]) -> dict[str, dict]:
-    found = {}
+    found = contextual_checkout_facts(messages)
     for message in messages:
         if message.get("role") != "user":
             continue
@@ -44,7 +46,7 @@ def supplied_customer_facts(messages: list[dict]) -> dict[str, dict]:
                 continue
             if label in {"Documento", "Teléfono"} and not 5 <= len(re.sub(r"\D", "", value)) <= 15:
                 continue
-            if value:
+            if value and (message.get("id") or 0) >= ((found.get(label) or {}).get("message_id") or 0):
                 found[label] = {"value": value, "message_id": message.get("id"), "at": message.get("created_at")}
     return found
 
