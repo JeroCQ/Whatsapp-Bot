@@ -400,17 +400,14 @@ def claim_follow_up(phone_number: str, token: str) -> bool:
         return False
 
 
-def get_message_logs(phone_number: str, limit: int = 6):
+def get_message_logs(phone_number: str, limit: int = 6, *, reply_context=False):
     """Recupera los últimos N mensajes para darle contexto a Gemini."""
     try:
         bounded_limit = max(1, min(int(limit), 50))
-        res = supabase.table("message_logs") \
-            .select("role,content,created_at,id,metadata") \
-            .eq("phone_number", phone_number) \
-            .order("created_at", desc=True) \
-            .order("id", desc=True) \
-            .limit(bounded_limit) \
-            .execute()
+        query = supabase.table("message_logs").select("role,content,created_at,id,metadata").eq("phone_number", phone_number)
+        if reply_context:
+            query = query.or_("metadata->>source.is.null,metadata->>source.neq.crm_delivery")
+        res = query.order("created_at", desc=True).order("id", desc=True).limit(bounded_limit).execute()
         rows = list(reversed(res.data)) if res.data else []
         # A CRM reset keeps source/audit rows intact but starts new bot context.
         reset = max((i for i, row in enumerate(rows)
@@ -420,7 +417,6 @@ def get_message_logs(phone_number: str, limit: int = 6):
     except Exception as e:
         print(f"Error obteniendo logs de mensajes: {e}")
         return []
-
 
 def resume_bot_state(conv_id: int):
     """Cuando el asesor cierra el ticket, reiniciamos el bot y conservamos su memoria."""
