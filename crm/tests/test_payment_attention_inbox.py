@@ -1,6 +1,7 @@
 from datetime import timedelta
 
 from fastapi.testclient import TestClient
+import pytest
 
 from crm_service.api import create_app
 from crm_service.models import Agent, CRMConversation, NotificationEvent, PushSubscription, SourceConversation, SourceMessage, now
@@ -9,7 +10,8 @@ from crm_service.sync import project_notification_events
 from tests.test_api import token
 
 
-def test_receipt_pages_human_inbox_without_pausing_ai_and_verified_order_stays_until_release(notifications_settings, sessions):
+@pytest.mark.parametrize("requires_registration", [False, True])
+def test_receipt_payment_and_order_are_distinct_human_actions(notifications_settings, sessions, requires_registration):
     moment = now()
     business, phone = "tanaka", "573001"
     metadata = {"source": "incoming", "payment_review_required": True, "photo_triage": {"kind": "possible_receipt"},
@@ -43,6 +45,8 @@ def test_receipt_pages_human_inbox_without_pausing_ai_and_verified_order_stays_u
     app = create_app(notifications_settings)
     sent = []
     with TestClient(app, headers={"Authorization": "Bearer " + token(notifications_settings, profile="operator")}) as client:
+        register_path = f"/v1/conversations/{business}/{phone}/payment-reviews/11/order"
+        assert client.post(register_path, json={"order_reference": "ORD-105"}).status_code == 409
         pending = client.get("/v1/inbox?bucket=awaiting_human").json()["items"]
         assert pending[0]["payment_review"]["status"] == "pending"
         assert pending[0]["bucket"] == "awaiting_human" and pending[0]["in_human_inbox"] is True
@@ -54,7 +58,7 @@ def test_receipt_pages_human_inbox_without_pausing_ai_and_verified_order_stays_u
         with sessions.begin() as session:
             session.add(SourceMessage(business_id=business, phone_number=phone, source_id=12, role="system", created_at=now(),
                                       message_metadata={"source": "payment_review", "payment_review": {
-                                          "source_message_id": 11, "status": "verified",
+                                          "source_message_id": 11, "status": "verified", "order_registration_required": requires_registration,
                                       }}))
         verified = client.get("/v1/inbox?bucket=awaiting_human").json()["items"]
         assert verified[0]["payment_review"]["dispatch_pending"] is True
@@ -63,5 +67,13 @@ def test_receipt_pages_human_inbox_without_pausing_ai_and_verified_order_stays_u
             case = session.get(CRMConversation, row_key)
             case.classification = {**case.classification, "inbox_release": {"at": now().isoformat()}}
             assert session.get(SourceConversation, row_key).state == state
-        assert client.get("/v1/inbox?bucket=awaiting_human").json()["items"] == []
+        released = client.get("/v1/inbox?bucket=awaiting_human").json()["items"]
+        assert bool(released) is requires_registration
+        if requires_registration:
+            first = client.post(register_path, json={"order_reference": "ORD-105"})
+            second = client.post(register_path, json={"order_reference": "ORD-105"})
+            assert first.status_code == second.status_code == 200
+            assert first.json() == second.json() == {"source_message_id": 11, "order_reference": "ORD-105"}
+            assert client.post(register_path, json={"order_reference": "ORD-106"}).status_code == 409
+            assert client.get("/v1/inbox?bucket=awaiting_human").json()["items"] == []
     app.state.engine.dispose()

@@ -78,6 +78,10 @@ class PaymentReviewInput(Input):
     decision: Literal["verified", "dismissed"]
 
 
+class PaymentOrderInput(Input):
+    order_reference: str = Field(min_length=1, max_length=100)
+
+
 class TransferInput(ControlInput):
     target_queue: Literal["retail", "wholesale"]
 
