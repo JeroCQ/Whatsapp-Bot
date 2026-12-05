@@ -1,18 +1,20 @@
 """Project the bot's payment evidence without changing conversation control."""
 
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import DateTime, String, and_, cast, func, or_, select, true, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 
 from crm_service.classification import EPOCH, timestamp
-from crm_service.models import CRMConversation, SourceMessage
+from crm_service.models import AuditEvent, CRMConversation, SourceMessage
 
 DECISIONS = ("verified", "dismissed")
 NOTICE_STATUSES = ("queued", "sent", "deferred", "failed", "unknown")
 REVIEW_SOURCES = ("payment_review", "payment_review_notice")
 BIGINT_MAX = 9223372036854775807
+ORDER_REGISTRATION = "crm.order_registered"
 
 
 def candidate_clause(message):
@@ -79,6 +81,35 @@ def payment_review_pending(session: Session, business: str, phone: str, source_i
     return session.scalar(linked) is None
 
 
+def registered_reference(receipt):
+    return select(AuditEvent.details["order_reference"].as_string()).where(
+        AuditEvent.business_id == receipt.business_id, AuditEvent.phone_number == receipt.phone_number,
+        AuditEvent.action == ORDER_REGISTRATION,
+        AuditEvent.details["source_message_id"].as_string() == cast(receipt.source_id, String),
+    ).correlate(receipt).limit(1).scalar_subquery()
+
+
+def register_payment_order(session: Session, business: str, phone: str, source_id: int, actor: str, reference: str):
+    receipt = session.get(SourceMessage, (business, source_id))
+    if receipt is None or receipt.phone_number != phone or not candidate(receipt):
+        raise ValueError("payment_review_receipt_not_found")
+    verified = session.scalar(select(SourceMessage.source_id).where(
+        *linked_decision(SourceMessage, receipt), SourceMessage.message_metadata["source"].as_string() == "payment_review",
+        SourceMessage.message_metadata["payment_review"]["status"].as_string() == "verified",
+    ).limit(1))
+    if verified is None:
+        raise ValueError("order_requires_verified_payment")
+    key = str(uuid5(NAMESPACE_URL, f"chatty:payment-order:{business}:{phone}:{source_id}"))
+    session.execute(insert(AuditEvent.__table__).values(
+        id=key, business_id=business, phone_number=phone, profile=actor, action=ORDER_REGISTRATION,
+        details={"source_message_id": source_id, "order_reference": reference},
+    ).on_conflict_do_nothing())
+    record = session.get(AuditEvent, key)
+    if record is None or record.details.get("order_reference") != reference:
+        raise ValueError("order_already_registered")
+    return {"source_message_id": source_id, "order_reference": reference}
+
+
 def dispatch_payment_clause():
     """A recorded payment remains actionable until the human work is released."""
     receipt, decision, close = aliased(SourceMessage), aliased(SourceMessage), aliased(SourceMessage)
@@ -92,7 +123,9 @@ def dispatch_payment_clause():
         receipt.business_id == CRMConversation.business_id, receipt.phone_number == CRMConversation.phone_number,
         *candidate_clause(receipt), decision.message_metadata["source"].as_string() == "payment_review",
         decision.message_metadata["payment_review"]["status"].as_string() == "verified",
-        or_(release_at.is_(None), decision.created_at > release_at), ~closed,
+        registered_reference(receipt).is_(None),
+        or_(decision.message_metadata["payment_review"]["order_registration_required"].as_boolean().is_(True),
+            and_(or_(release_at.is_(None), decision.created_at > release_at), ~closed)),
     ).correlate(CRMConversation).exists()
 
 
@@ -109,11 +142,13 @@ def payment_reviews(session: Session, keys: list[tuple[str, str]]) -> dict[tuple
     )
     partition = (receipt.business_id, receipt.phone_number)
     pending = latest.c.status.is_(None)
+    order_reference = registered_reference(receipt)
     ranked = (
         select(*partition, receipt.source_id,
-               func.coalesce(latest.c.status, "pending").label("status"), latest.c.notice,
+               func.coalesce(latest.c.status, "pending").label("status"), latest.c.notice, order_reference.label("order_reference"),
                func.count().filter(pending).over(partition_by=partition).label("pending_count"),
                func.row_number().over(partition_by=partition, order_by=(pending.desc(),
+                   and_(latest.c.status == "verified", order_reference.is_(None)).desc().nulls_last(),
                    func.coalesce(latest.c.decision_at, receipt.created_at).desc(), receipt.source_id.desc())).label("rank"))
         .select_from(receipt).outerjoin(latest, true())
         .where(tuple_(*partition).in_(keys), *candidate_clause(receipt)).subquery()
@@ -122,6 +157,7 @@ def payment_reviews(session: Session, keys: list[tuple[str, str]]) -> dict[tuple
         (row.business_id, row.phone_number): {
             "source_message_id": row.source_id, "status": row.status, "pending_count": row.pending_count,
             "notice_status": row.notice if row.notice in NOTICE_STATUSES else None,
+            "order_reference": row.order_reference,
         }
         for row in session.execute(select(ranked).where(ranked.c.rank == 1))
     }

@@ -65,6 +65,7 @@ from crm_service.payment_reviews import (
     payment_reviews,
     pending_payment_clause,
     project_confirmed_review,
+    register_payment_order,
 )
 from crm_service.routing import attention_queue_expression, authorize_case, queue_clause
 from crm_service.schemas import (
@@ -75,6 +76,7 @@ from crm_service.schemas import (
     HumanMessageInput,
     NoteInput,
     PaymentReviewInput,
+    PaymentOrderInput,
     PreferencesInput,
     PushInput,
     PushReceipt,
@@ -461,6 +463,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError:
             raise HTTPException(502, "payment_review_bot_response_invalid") from None
         return {"payment_review": review}
+
+    @app.post("/v1/conversations/{business_id}/{phone_number}/payment-reviews/{source_message_id}/order")
+    def record_payment_order(
+        business_id: str, phone_number: str, source_message_id: Annotated[int, Path(ge=1, le=BIGINT_MAX)],
+        body: PaymentOrderInput, principal: Auth, session: DB,
+    ) -> dict[str, Any]:
+        _, crm = conversation(session, principal, business_id, phone_number)
+        if crm.assigned_to and not principal.is_admin and not principal.owns(crm.assigned_to):
+            raise HTTPException(403, "conversation_owned_by_another_actor")
+        try:
+            return register_payment_order(session, business_id, phone_number, source_message_id,
+                                          principal.profile, body.order_reference)
+        except ValueError as error:
+            raise HTTPException(404 if str(error) == "payment_review_receipt_not_found" else 409, str(error)) from None
 
     def media_gateway(principal: Actor, business_id: str, phone: str) -> BotGateway:
         principal.authorize(business_id)
