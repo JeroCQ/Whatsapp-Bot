@@ -81,7 +81,7 @@ class Settings:
     CRM_CONTROL_ENABLED = parse_boolean_env("CRM_CONTROL_ENABLED", default=False)
     CRM_PROMOTION_CONSENT_ENABLED = parse_boolean_env("CRM_PROMOTION_CONSENT_ENABLED", default=False)
     CRM_CUSTOMER_INSIGHTS_ENABLED = parse_boolean_env("CRM_CUSTOMER_INSIGHTS_ENABLED", default=False)
-    CRM_PAYMENT_REVIEW_ENABLED = parse_boolean_env("CRM_PAYMENT_REVIEW_ENABLED", default=False)
+    CRM_PAYMENT_REVIEW_ENABLED = parse_boolean_env("CRM_PAYMENT_REVIEW_ENABLED", default=CRM_CONTROL_ENABLED)
     CRM_BOT_CONTROL_SECRET = os.getenv("CRM_BOT_CONTROL_SECRET", "")
     CRM_SOURCE_READ_ENABLED = parse_boolean_env("CRM_SOURCE_READ_ENABLED", default=False)
     CRM_SOURCE_READ_SECRET = os.getenv("CRM_SOURCE_READ_SECRET", "")
