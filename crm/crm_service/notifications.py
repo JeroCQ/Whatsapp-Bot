@@ -68,7 +68,7 @@ def notice_content(session: Session, event: NotificationEvent, crm: CRMConversat
                    source: SourceConversation | None = None) -> dict[str, Any]:
     crm = crm or session.get(CRMConversation, (event.business_id, event.phone_number))
     source = source or session.get(SourceConversation, (event.business_id, event.phone_number))
-    snapshot = crm.classification.get("notification", {}) if crm else {}
+    snapshot = event_snapshot(crm, event) or {}
     kind = snapshot.get("kind", "handoff")
     brand = {"memos": "Memo’s", "briosos": "Briosos", "tanaka": "Tanaka", "velvet": "Velvet"}.get(event.business_id, event.business_id)
     name = compact_text(source.name if source else "", 60) or event.phone_number
@@ -177,6 +177,17 @@ def preference(agent: Agent, business: str, channel: str) -> bool:
     )
 
 
+def event_snapshot(crm: CRMConversation | None, event: NotificationEvent) -> dict[str, Any] | None:
+    """Resolve an event from the current human assignment cycle."""
+    if not crm or crm.classification.get("in_human_inbox") is False or crm.classification.get("notification_on_hold") is False:
+        return None
+    snapshot = crm.classification.get("notification_events", {}).get(str(event.transition))
+    if snapshot is not None:
+        return snapshot
+    # Legacy projections have only one snapshot. Never replay an older legacy event.
+    return crm.classification.get("notification", {}) if event.transition == crm.transition else None
+
+
 def notification_allowed(session: Session, event: NotificationEvent, agent: Agent, channel: str) -> bool:
     if not preference(agent, event.business_id, channel):
         return False
@@ -184,9 +195,9 @@ def notification_allowed(session: Session, event: NotificationEvent, agent: Agen
     if timestamp(event.created_at) < timestamp(routing.get("since")):
         return False
     crm = session.get(CRMConversation, (event.business_id, event.phone_number))
-    if not crm or event.transition != crm.transition or crm.classification.get("in_human_inbox") is False:
+    snapshot = event_snapshot(crm, event)
+    if crm is None or snapshot is None:
         return False
-    snapshot = crm.classification.get("notification", {})
     if snapshot.get("kind") == "message":
         read = session.get(ReadState, (event.business_id, event.phone_number, agent.profile))
         if read and read.last_message_id >= int(snapshot.get("message_id", 0)):
@@ -213,7 +224,9 @@ def send_push(subscription: dict[str, Any], payload: dict[str, Any], settings: S
             vapid_private_key=vapid_identity(settings.vapid_private_key),
             vapid_claims={"sub": settings.vapid_subject},
             ttl=3600,
-            headers={"Urgency": "high", "Topic": payload["conversation_tag"]},
+            # The gateway can replace retries for one event. The service worker
+            # still groups distinct events under the same conversation tag.
+            headers={"Urgency": "high", "Topic": hashlib.sha256(payload["id"].encode()).hexdigest()[:32]},
             timeout=4,
         )
         return PushResult(int(response.status_code), response.headers.get("Retry-After", ""))

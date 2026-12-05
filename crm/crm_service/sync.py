@@ -2,7 +2,7 @@ import hashlib
 import logging
 import time
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Protocol
 from urllib.parse import urlencode
 
@@ -10,6 +10,7 @@ from sqlalchemy import or_, select, text, true, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from crm_service.budget import BudgetExhausted, ReadBudget
+from crm_service.checkout_facts import contextual_checkout_facts
 from crm_service.classification import CLASSIFICATION_VERSION, EPOCH, classify, timestamp
 from crm_service.delivery import project_message, visible_message_clause
 from crm_service.local_targets import require_disposable_source
@@ -24,11 +25,81 @@ from crm_service.models import (
     now,
 )
 from crm_service.routing import QUEUE_ROUTING_VERSION, project_queue
-from crm_service.notifications import notice_snapshot
+from crm_service.notifications import NOTICE_MAX_AGE, notice_snapshot
 from crm_service.settings import Business, Settings
 from crm_service.source import SourceFailure
 
 logger = logging.getLogger(__name__)
+_NOTICE_HISTORY_LIMIT = 128
+
+
+def project_notification_events(source, previous, result, messages, transition, moment, *, emit):
+    """Snapshot each relevant event for the current observed human attention cycle."""
+    state = source.state
+    crm = state.get("human_support_provider") == "crm"
+    on_hold = (state.get("is_paused") is True and bool(result.get("in_human_inbox"))
+               and (not crm or state.get("crm_control_phase") in {"waiting", "pausing", "human"}))
+    previous_hold = previous.get("notification_on_hold", previous.get("in_human_inbox", False))
+    previous_source_id = previous.get("last_message_id") or 0
+    previous_handoff = previous.get("notification_handoff_id", previous_source_id)
+    previous_incoming = previous.get("notification_incoming_id", previous_source_id)
+    cutoff = moment - NOTICE_MAX_AGE
+    incoming = sorted((row for row in messages if row["role"] == "user"), key=lambda row: row["id"])
+    handoffs = [row for row in messages if row["role"] == "system"
+                and row["metadata"].get("source") == "crm_handoff"
+                and row["metadata"].get("business_id") == source.business_id]
+    marker = max(handoffs, key=lambda row: row["id"], default=None)
+    newest_handoff = marker["id"] if marker else 0
+    release_id = max((row["id"] for row in messages if row["id"] > previous_source_id and row["role"] == "system"
+                      and row["metadata"].get("source") == "crm_close"), default=0)
+    if release_id and release_id > newest_handoff:
+        on_hold = False
+    new_handoff = bool(on_hold and marker and newest_handoff > previous_handoff
+                       and cutoff <= timestamp(marker["created_at"]))
+    entering = on_hold and (not previous_hold or new_handoff)
+    queue_changed = source.business_id == "memos" and previous.get("attention_queue") != result.get("attention_queue")
+
+    result["notification_on_hold"] = on_hold
+    result["notification_handoff_id"] = max(previous_handoff, newest_handoff)
+    result["notification_incoming_id"] = max(previous_incoming, incoming[-1]["id"] if incoming else 0)
+    if previous.get("notification"):
+        result["notification"] = previous["notification"]
+    snapshots = {}
+    if on_hold and not entering and not queue_changed:
+        snapshots = {key: snapshot for key, snapshot in (previous.get("notification_events") or {}).items()
+                     if cutoff <= timestamp(snapshot.get("created_at"))}
+
+    pending = []
+    if emit and on_hold:
+        floor = previous_incoming
+        if entering:
+            # The inbound that caused the handoff is already represented by its
+            # handoff notice. Later turns in this batch retain their own events.
+            if new_handoff:
+                preview = [row for row in incoming if row["id"] < newest_handoff][-1:]
+                floor = max(floor, newest_handoff)
+            else:
+                preview = incoming[-1:]
+                if preview:
+                    floor = max(floor, preview[0]["id"])
+            pending.append(("handoff", preview))
+        pending.extend(("message", [row]) for row in incoming if row["id"] > floor
+                       and cutoff <= timestamp(row["created_at"]))
+
+    emitted: list[tuple[int, datetime]] = []
+    for kind, preview in pending:
+        transition += 1
+        event_time = moment + timedelta(microseconds=len(emitted))
+        snapshot = {**notice_snapshot(source, preview, kind), "created_at": event_time.isoformat()}
+        snapshots[str(transition)] = snapshot
+        result["notification"] = snapshot
+        emitted.append((transition, event_time))
+    if len(snapshots) > _NOTICE_HISTORY_LIMIT:
+        # Keep the genuine handoff even when a busy conversation fills its map.
+        newest = sorted(snapshots, key=lambda key: (snapshots[key].get("kind") == "handoff", int(key)), reverse=True)
+        snapshots = {key: snapshots[key] for key in newest[:_NOTICE_HISTORY_LIMIT]}
+    result["notification_events"] = snapshots
+    return emitted
 
 
 class Reader(Protocol):
@@ -547,12 +618,16 @@ class Synchronizer:
                               with_for_update=True, populate_existing=True)
             result = classify(source.state, messages, source.handoff, now(), warnings,
                               previous=row.classification if row else None)
+            facts = contextual_checkout_facts(messages)
+            if facts:
+                result["checkout_customer_facts"] = facts
             if business.id in self.settings.customer_insights_businesses:
                 from crm_service.customer_analysis import queue_human_analysis
                 previous_id = (row.classification.get("live_analysis_message_id", 0) if row else 0) or 0
                 moment = now()
+                contact_details = {fact["message_id"] for name, fact in facts.items() if name != "Pago"}
                 latest_id = max((int(message["id"]) for message in messages
-                                 if message["created_at"] >= moment - timedelta(minutes=10)
+                                 if message["created_at"] >= moment - timedelta(minutes=10) and message["id"] not in contact_details
                                  and (message["role"] == "user" or (
                                      message["role"] == "asesor" and
                                      message["metadata"].get("delivery_status") in {"accepted", "sent", "delivered", "read"}
@@ -566,19 +641,6 @@ class Synchronizer:
                 result["live_analysis_message_id"] = previous_id
             prior_human = bool(row and row.bucket in {"awaiting_human", "human_active"} and row.classification.get("in_human_inbox") is not False)
             entering = result["bucket"] == "awaiting_human" and result.get("in_human_inbox", True) and not prior_human
-            incoming_id = max((int(m["id"]) for m in messages if m["role"] == "user"), default=0)
-            previous_incoming = row.classification.get("notification_incoming_id", row.classification.get("last_message_id")) if row else None
-            new_incoming = bool(
-                baseline and previous_incoming is not None and incoming_id > previous_incoming
-                and result.get("in_human_inbox") and source.state.get("is_paused") is True
-                and result.get("unanswered_customer_count", 0) > 0
-            )
-            # Establish the watermark without replaying a backlog on upgrade/backfill.
-            result["notification_incoming_id"] = incoming_id
-            if entering or new_incoming:
-                result["notification"] = notice_snapshot(source, messages, "handoff" if entering else "message")
-            elif row and row.classification.get("notification"):
-                result["notification"] = row.classification["notification"]
             if business.id == "memos":
                 routing = project_queue(source.state, row.classification if row else {}, entering)
                 queue = routing["attention_queue"]
@@ -597,24 +659,31 @@ class Synchronizer:
             source.warnings = result["data_quality_warnings"]
             source.dirty = False
             count += 1
+            previous = row.classification if row else {}
             if row is None:
                 row = CRMConversation(
                     business_id=business.id, phone_number=source.phone_number, transition=0, version=1
                 )
                 session.add(row)
-            if entering or new_incoming:
-                row.transition += 1
+            notices = project_notification_events(
+                source, previous, result, messages, row.transition, now(),
+                emit=baseline and self.settings.notifications_enabled,
+            )
+            if notices:
+                row.transition = notices[-1][0]
             row.bucket, row.classification, row.sort_key = result["bucket"], result, result["sort_key"]
             session.flush()
-            if baseline and (entering or new_incoming) and self.settings.notifications_enabled:
+            if notices:
                 link = "/chats?" + urlencode({"chat": f"{business.id}:{source.phone_number}", "bucket": "needs_reply"})
-                session.add(
+                session.add_all(
                     NotificationEvent(
                         business_id=business.id,
                         phone_number=source.phone_number,
-                        transition=row.transition,
+                        transition=transition,
+                        created_at=created_at,
                         link=link,
                     )
+                    for transition, created_at in notices
                 )
             budget.check()
 

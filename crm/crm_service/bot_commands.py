@@ -107,17 +107,21 @@ class CommandCoordinator:
                     session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": attention_lock(row.business_id, row.phone_number)})
                     assert crm is not None
                     crm.assigned_to = str(result["target_actor"])
+                    crm.transition += 1
+                    created = now()
+                    notification = {**crm.classification.get("notification", {}), "kind": "transfer",
+                                    "reason": "Transferencia de un asesor", "created_at": created.isoformat()}
                     crm.classification = {**crm.classification, "attention_queue": result["target_queue"],
-                                          "notification": {**crm.classification.get("notification", {}),
-                                                           "kind": "transfer", "reason": "Transferencia de un asesor"},
+                                          "notification": notification,
+                                          "notification_events": {str(crm.transition): notification},
                                           "queue_needs_classification": False, "queue_transferred": True,
                                           "queue_control_version": control["version"]}
                     crm.version += 1
-                    crm.transition += 1
                     events = select(NotificationEvent.id).where(NotificationEvent.business_id == row.business_id,
                                                                  NotificationEvent.phone_number == row.phone_number)
                     session.execute(update(PushDelivery).where(PushDelivery.event_id.in_(events), PushDelivery.status == "pending").values(status="disabled"))
-                    session.add(NotificationEvent(business_id=row.business_id, phone_number=row.phone_number, transition=crm.transition,
+                    session.add(NotificationEvent(business_id=row.business_id, phone_number=row.phone_number,
+                                                  transition=crm.transition, created_at=created,
                                                   link=f"/chats?chat={row.business_id}:{row.phone_number}&bucket=needs_reply"))
                     self._audit(session, row, "crm.queue_transferred", "confirmed")
             if row.operation == "take" and result["status"] == "confirmed":
@@ -153,7 +157,7 @@ class CommandCoordinator:
         if kind != "dismiss":
             crm.bucket = "ai_active"
         crm.classification = {
-            **crm.classification, "bucket": crm.bucket, "in_human_inbox": False,
+            **crm.classification, "bucket": crm.bucket, "in_human_inbox": False, "notification_events": {},
             **({"priority": 0, "priority_reason": "no_human_attention_required", "attention_since": None,
                 "waiting_seconds": 0} if kind != "dismiss" else {}),
             "inbox_release": {"command_id": command.command_id, "at": now().isoformat(), "kind": kind,

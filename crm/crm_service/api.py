@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import and_, func, or_, select, text, tuple_, update
+from sqlalchemy import String, and_, cast, func, or_, select, text, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError, TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
@@ -18,6 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from crm_service.bot_commands import CommandCoordinator
 from crm_service.bot_gateway import BotGateway, BotGatewayError
 from crm_service.central_admin import create_admin_router
+from crm_service.checkout_facts import checkout_data_with_facts
 from crm_service.classification import timestamp
 from crm_service.db import database
 from crm_service.delivery import (
@@ -250,6 +251,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         classification.pop("sort_key", None)
         classification.pop("classification_version", None)
         classification.pop("inbox_release", None)
+        classification.pop("notification_events", None)
+        classification.pop("checkout_customer_facts", None)
         key = (source.business_id, source.phone_number)
         latest_incoming, unread = counts if counts is not None else incoming_counts(
             session, principal, [key]).get(key, (0, 0))
@@ -893,11 +896,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             extras["commercial_history"] = customer_metrics(session, business_id, phone_number)
             present = now()
             extras["commercial_history"]["recent_usage"] = usage_metrics(session, business_id, present - timedelta(days=30), present, phone_number)
+        checkout = crm.classification.get("checkout_customer_facts")
+        source_state = source.state
+        existing_data = source_state.get("customer_data") or {}
+        if checkout and isinstance(existing_data, dict):
+            source_state = {**source_state, "customer_data": checkout_data_with_facts(existing_data, checkout)}
         return {
             **display(session, principal, source, crm,
                       payment_review=payment_reviews(session, [(business_id, phone_number)]).get((business_id, phone_number))),
             **extras,
-            "source_state": source.state,
+            "source_state": source_state,
             "customer": source.customer,
             "handoff_delivery": source.handoff,
             "messages": [serialize_message(m) for m in reversed(rows[:limit])],
@@ -1160,11 +1168,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             select(NotificationEvent, CRMConversation, SourceConversation)
             .select_from(NotificationEvent)
             .join(CRMConversation, and_(CRMConversation.business_id == NotificationEvent.business_id,
-                                       CRMConversation.phone_number == NotificationEvent.phone_number,
-                                       CRMConversation.transition == NotificationEvent.transition))
+                                       CRMConversation.phone_number == NotificationEvent.phone_number))
             .join(SourceConversation, and_(SourceConversation.business_id == NotificationEvent.business_id,
                                            SourceConversation.phone_number == NotificationEvent.phone_number))
             .where(NotificationEvent.business_id.in_(allowed))
+            .where(or_(
+                CRMConversation.transition == NotificationEvent.transition,
+                CRMConversation.classification["notification_events"][cast(NotificationEvent.transition, String)]["kind"].as_string().is_not(None),
+            ))
             .where(queue_clause(principal), CRMConversation.classification["in_human_inbox"].as_boolean().is_distinct_from(False))
             .where(NotificationEvent.created_at >= timestamp(agent.preferences.get("_crm_operator", {}).get("since") if agent else None))
             .order_by(NotificationEvent.created_at.desc(), NotificationEvent.id)
