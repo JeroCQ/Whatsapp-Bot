@@ -46,9 +46,9 @@ from follow_up_policy import load_business_policy, parse_timestamp
 from human_support import human_handoffs_enabled
 from observability import current_trace, operational_event, update_trace
 from tanaka_checkout import (
-    MONEY, PRESENTATION_EXPLANATION, RetailCheckout, asks_what_presentation_means, contains_payment_coordinates,
+    MONEY, PRESENTATION_EXPLANATION, RetailCheckout, asks_order_total, asks_what_presentation_means, contains_payment_coordinates,
     delivery_only_reply, order_customer_text,
-    quote_and_clarification, requests_verified_payment, safe_quote_clarification,
+    quote_and_clarification, requests_verified_payment, safe_quote_clarification, selected_bold_transfer, selected_delivery_zone,
 )
 from database import (
     ensure_bot_only_state,
@@ -192,8 +192,8 @@ _UNVERIFIED_PAYMENT_CLAIM = re.compile(
     r"(?:confirmad[oa]|verificad[oa]|aprobad[oa]|recibid[oa])|(?:confirmamos|verificamos|validamos|recibimos)"
     r"\s+(?:(?:correctamente|ya|el|la|tu|su)\s+)*(?:pago|transferencia|abono))\b"
 )
-_CHECKOUT_LABELS = {"Nombre": "nombre y apellido", "Teléfono": "teléfono de contacto", "Ciudad": "ciudad",
-                    "Barrio": "barrio", "Dirección": "dirección", "Documento": "cédula", "Email": "correo"}
+_CHECKOUT_LABELS = {"Nombre": "tu nombre completo", "Teléfono": "el teléfono de contacto", "Ciudad": "la ciudad",
+                    "Barrio": "el barrio", "Dirección": "la dirección exacta", "Documento": "cédula", "Email": "correo"}
 _TANAKA_CATALOG_NEXT_ACTION = re.compile(
     r"\b(?:comparte(?:me|nos)?|confirma(?:me|nos)?|envia(?:me|nos)?|indica(?:me|nos)?|dime|cuentame|"
     r"me confirmas|nos confirmas|me compartes|falta confirmar|pendiente de|"
@@ -213,9 +213,31 @@ def _receipt_checkout_reply(values, known, phone):
         needed.discard("Teléfono")
     missing = [_CHECKOUT_LABELS[key] for key in ("Nombre", "Teléfono", "Ciudad", "Barrio", "Dirección") if key in needed]
     invoice = [_CHECKOUT_LABELS[key] for key in ("Documento", "Email") if key in needed]
-    delivery_request = "Para completar los datos del pedido, ¿me compartes " + ", ".join(missing) + "?" if missing else ""
+    required = " y ".join(filter(None, (", ".join(missing[:-1]), missing[-1]))) if missing else ""
+    delivery_request = f"Para completar los datos del pedido, ¿me compartes {required}?" if required else ""
     invoice_request = "Si necesitas factura, puedes compartir " + " y ".join(invoice) + "." if invoice else ""
     return " ".join(part for part in (delivery_request, invoice_request) if part)
+
+
+def _tanaka_quote_next_step(customer_text, instruction, draft, remembered, phone, model_reply):
+    """Follow a verified quote with the agreed payment and only missing details."""
+    key = re.search(r"\*\*(@bold[0-9A-Za-z_]+)\*\*", instruction) if selected_bold_transfer(customer_text) else None
+    if key:
+        selected_zone = selected_delivery_zone(customer_text, instruction)
+        draft_zone = draft.get("destination", "") if isinstance(draft, dict) else ""
+        destination = selected_zone or str(draft_zone or "")
+        known = dict(remembered)
+        if selected_zone == "Valle de Lili":
+            known.update(Barrio=selected_zone, Ciudad="Cali")
+        fields = ["Nombre"] if destination.lower() == "recogida" else ["Nombre", "Teléfono", "Ciudad", "Barrio", "Dirección"]
+        if re.search(r"\b(?:quiero|necesito|enviame|solicito|requiero) (?:la |una )?factura\b", _payment_text(customer_text)):
+            fields += ["Documento", "Email"]
+        details = _receipt_checkout_reply(fields, known, phone) if destination else ""
+        receipt = "Envíame el comprobante por aquí." if "?" in details else "¿Me envías el comprobante por aquí?"
+        return "\n".join(part for part in (f"Llave Bold {key[1]}", receipt, details) if part)
+    if model_reply and not MONEY.search(model_reply) and "?" in model_reply:
+        return model_reply
+    return "¿Confirmamos el pedido así?"
 
 
 @dataclass
@@ -787,7 +809,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 and not deterministic_b2b_reason and not independent_request and not preapproved_retail_reply):
             checkout = ai_data.get("checkout")
             is_link_checkout = bool(re.search(r"\b(?:enlace|link)\s+de\s+pago\b|\bpag\w*\s+por\s+link\b", _payment_text(response_text)))
-            wants_checkout = re.search(
+            wants_total = asks_order_total(text)
+            wants_checkout = wants_total or re.search(
                 r"\b(?:cuanto\s+(?:debo|tengo que)\s+(?:pagar|transferir)|"
                 r"total\s+(?:de\s+)?(?:mi|el)\s+pedido|pago\s+por\s+transferencia|voy\s+a\s+transferir)\b",
                 _payment_text(text),
@@ -801,12 +824,19 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             elif is_link_checkout and contains_payment_coordinates(response_text):
                 response_text = "El link de pago tiene un recargo del 2,5 %. Confirmemos el importe y el enlace antes de pagar."
                 ai_data["follow_up_message"] = ""
-            elif not is_link_checkout and (payable or (checkout and wants_checkout)):
+            elif not is_link_checkout and (payable or wants_total or (checkout and wants_checkout)):
                 customer_text = order_customer_text(history, text)
-                quote, clarification = quote_and_clarification(checkout, SYSTEM_INSTRUCTION, customer_text, colombia_now)
+                quote, clarification = quote_and_clarification(
+                    checkout, SYSTEM_INSTRUCTION, customer_text, colombia_now, history=history,
+                    recap=response_text if wants_total and not trigger_handoff else "",
+                )
                 if quote:
-                    response_text = quote + ("\n\n" + response_text if response_text and not MONEY.search(response_text) else "")
-                else:
+                    next_step = _tanaka_quote_next_step(customer_text, SYSTEM_INSTRUCTION, checkout,
+                                                       remembered_data, phone, response_text)
+                    response_text = f"{quote}\n\n{next_step}"
+                elif payable or checkout or not MONEY.search(response_text) or re.search(
+                    r"\b(?:total|pag[oa]|transfiero|domicilio)\b", _payment_text(text),
+                ):
                     operational_event("ORDER_QUOTE_INCOMPLETE", phone=phone, stage="CHECKOUT",
                                       reason="missing_tariff_or_customer_order_evidence",
                                       result="manual_review" if trigger_handoff else "clarification_requested")
