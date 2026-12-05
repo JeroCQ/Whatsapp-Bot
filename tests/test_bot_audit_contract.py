@@ -55,6 +55,28 @@ def routed_bot(monkeypatch, request):
     return route, pauses
 
 
+@pytest.mark.parametrize("routed_bot", ["tanaka", "memos", "velvet", "briosos"], indirect=True)
+def test_receipt_requires_human_when_no_data_is_missing(routed_bot, monkeypatch):
+    from observability import message_trace
+    from payment_reviews import __name__ as payment_module
+
+    route, pauses = routed_bot
+    module = route.module
+    monkeypatch.setattr(module, "human_handoffs_enabled", lambda *_: True)
+    monkeypatch.setattr(payment_module + ".parallel_payment_review_enabled", lambda *_: True)
+    monkeypatch.setattr(payment_module + ".payment_review_context", lambda *_: {"source_message_id": 1, "status": "pending"})
+    monkeypatch.setattr(module, "get_message_logs", lambda *_, **__: [
+        {"id": 1, "role": "user", "content": "[Imagen]", "metadata": {"source_event_id": "receipt"}},
+    ])
+    monkeypatch.setattr(module, "_call_gemini", lambda *_: types.SimpleNamespace(text=json.dumps({
+        "response": "Gracias por enviarlo.", "missing_checkout_fields": [], "trigger_handoff": False,
+    })))
+    with message_trace(source_event_id="receipt", photo_triage={"kind": "possible_receipt"}):
+        turn = module.process_message_logic("573110000100", "", is_image=True, log_inbound=False)
+    assert turn.handoff_requested and len(pauses) == 1
+    assert "revisar el abono" in turn.response and "registrará la orden" in turn.response
+
+
 @pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
 def test_tanaka_replies_to_a_correction_without_reasking_the_known_location(routed_bot, monkeypatch):
     route, pauses = routed_bot

@@ -9,7 +9,7 @@ from human_support import uses_crm
 
 logger = logging.getLogger(__name__)
 FIELDS = "id,phone_number,role,content,created_at,event_key,metadata"
-NOTICE = "Gracias. Ya verificamos el abono de tu comprobante. Seguimos con tu pedido."
+NOTICE = "Ya verificamos el abono de tu comprobante. El equipo revisará los productos y registrará la orden."
 REVIEW_SOURCE = "payment_review"
 NOTICE_SOURCE = "payment_review_notice"
 NOTICE_STATUS = {"accepted": "sent", "sent": "sent", "delivered": "sent", "read": "sent", "failed": "failed"}
@@ -76,6 +76,7 @@ def mark_review(storage, business, phone, source_id, decision, actor):
     data = {"status": decision, "actor": actor}
     if decision == "verified":
         data["notice_status"] = "queued"
+        data["order_registration_required"] = True
     review, created = _write(storage, business, phone, source_id, key, REVIEW_SOURCE, data)
     if not review:
         raise PaymentReviewError("payment_review_not_saved", 503)
@@ -146,12 +147,10 @@ def resume_notice(config, phone, trigger):
 
 
 def deliver_notice(business, phone, source_id):
-    from commercial_intents import tanaka_contextual_close_only
     from config import config
     from database import save_message_log, supabase
-    from follow_up_policy import parse_timestamp
     from human_control_store import ControlError
-    from main import get_control_store, schedule_follow_up_sequence, send_whatsapp_message
+    from main import get_control_store, send_whatsapp_message
     from observability import current_trace, message_trace
     from processing_lock import phone_lock
     from provider_errors import ProviderError
@@ -214,12 +213,3 @@ def deliver_notice(business, phone, source_id):
             if is_ai and provider_id:
                 save_message_log(phone, "model", NOTICE)
             _notice(supabase, business, phone, source_id, status)
-            if is_ai and status == "sent" and business == "tanaka":
-                inbound_ids = control.get("inbound_message_ids") or []
-                last_expiry = parse_timestamp(expiry)
-                if inbound_ids and last_expiry:
-                    with message_trace(crm_control_version=control["version"], source_event_id=inbound_ids[-1]):
-                        schedule_follow_up_sequence(
-                            phone, tanaka_contextual_close_only("PURCHASE_CONFIRMED"),
-                            customer_message_received_at=last_expiry - timedelta(hours=24),
-                        )

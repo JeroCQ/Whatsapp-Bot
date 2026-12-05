@@ -28,6 +28,7 @@ from file_catalog import (
 from conversation_quality import (
     contextual_question, conversational_messages, friction_signal, requests_human_support, review_conversation_reply,
 )
+from receipt_checkout import ACKNOWLEDGEMENT, last_receipt_collection, remaining_delivery_fields
 from conversation_summary import compact_order_summary, merge_customer_facts, supplied_customer_facts
 from gemini_errors import (
     GeminiResponseError,
@@ -174,7 +175,7 @@ class TanakaCheckoutResponse(BotResponse):
 class ReceiptCheckoutResponse(QualifiedPurchaseResponse):
     missing_checkout_fields: list[Literal["Nombre", "Teléfono", "Ciudad", "Barrio", "Dirección", "Documento", "Email"]] = Field(
         default_factory=list,
-        description="Datos faltantes imprescindibles para la entrega acordada, o de factura si corresponde. Vacío si no hay pedido acordado, están completos o ya se pidieron.",
+        description="Datos de entrega imprescindibles que aún faltan. Si ya están completos, falta validar el pedido o solo quedan datos opcionales, deja vacío para que el equipo se haga cargo.",
     )
 
 
@@ -459,6 +460,18 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     else:
         notice = ""
 
+    def receipt_order_handoff():
+        if not handoffs_enabled:
+            return BotTurn(ACKNOWLEDGEMENT, [], follow_up_message="")
+        if payment_status == "verified":
+            reason = "Abono verificado. El equipo debe registrar la orden y coordinar el despacho."
+            reply = "El abono ya está verificado. El equipo revisará los productos y registrará la orden."
+        else:
+            reason = "Pedido con comprobante. Verificar el abono y registrar la orden son dos pasos pendientes del equipo."
+            reply = ACKNOWLEDGEMENT + " Después revisará los productos y registrará la orden."
+        pause_bot_for_handoff(phone, reason)
+        return BotTurn(reply, [], follow_up_message="", handoff_requested=True, handoff_reason=reason)
+
     def with_hours(reply):
         return f"{reply.rstrip()}\n\n{notice}" if reply and notice else reply
 
@@ -543,15 +556,15 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             return f"{reply.rstrip()} {question}".lstrip()
         return reply
 
-    receipt_only_turn = receipt_checkout and not independent_request and ("?" not in str(text) or status_question)
+    receipt_only_turn = receipt_checkout and not independent_request and payment_status in {"pending", "verified"}
     if has_payment_review:
         system_instruction_with_files += (
             "\nFlujo interno de comprobantes: la revisión del posible comprobante ya se tramita en el panel. "
             "Continúa la conversación y pide únicamente datos faltantes del pedido aceptado, según su modalidad "
             "de entrega o recogida, y datos de factura cuando correspondan. Reutiliza los datos ya dados; "
-            "si solo se adjuntó la foto y no falta nada, puedes dejar la respuesta vacía. No pidas datos de "
+            "si ya están completos, el equipo se hace cargo de validar el abono y registrar la orden. No pidas datos de "
             "factura que el cliente rechazó ni dirección de entrega para recogida. "
-            "No derives ni anuncies la revisión por el solo hecho de recibir el comprobante. No repitas avisos de "
+            "Si faltan datos de entrega, pídelos antes de entregar el caso al equipo. El equipo verifica el abono y registra la orden por separado. No repitas avisos de "
             "revisión o confirmación, no vuelvas a pedir el comprobante existente y no solicites el mismo abono. "
             "No declares un pedido confirmado, pagado o listo por haber recibido la imagen. El panel notifica "
             "las verificaciones expresas por separado. Respeta las derivaciones por motivos independientes."
@@ -683,6 +696,13 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             reply = ("Recibí la imagen del posible comprobante. El equipo debe verificar el pago."
                      if photo_kind == "possible_receipt" else "El equipo puede ayudarte a identificar el producto de la foto.")
             return BotTurn(reply, [], follow_up_message="", handoff_requested=True, handoff_reason=reason)
+        if payment_status in {"pending", "verified"} and not is_image and not independent_request and not status_question:
+            asked = last_receipt_collection(history, receipt_source)
+            if asked:
+                remaining = remaining_delivery_fields(asked, remembered_data, phone)
+                if remaining and len(remaining) < len(asked):
+                    return BotTurn(_receipt_checkout_reply(list(remaining), {}, phone), [], follow_up_message="")
+                return receipt_order_handoff()
         if has_payment_review and not is_image and not independent_request and status_question:
             if notice_pending:
                 return BotTurn("", [], follow_up_message="")
@@ -866,8 +886,12 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             reason = ""
             response_text = _bot_only_customer_response(response_text)
         if receipt_only_turn and not trigger_handoff:
-            reply = _receipt_checkout_reply(ai_data.get("missing_checkout_fields"), remembered_data, phone) or "Gracias por enviarlo."
-            return BotTurn(reply, [], follow_up_message="")
+            missing = remaining_delivery_fields(ai_data.get("missing_checkout_fields"), remembered_data, phone)
+            if missing:
+                receipt_reply = ACKNOWLEDGEMENT if payment_status == "pending" else "El abono ya está verificado."
+                question = _receipt_checkout_reply(list(missing), {}, phone)
+                return BotTurn(f"{receipt_reply}\n\n{question}", [], follow_up_message="")
+            return receipt_order_handoff()
         elif has_payment_review and _UNVERIFIED_PAYMENT_CLAIM.search(_payment_text(response_text)):
             response_text = "¿En qué más te puedo ayudar?" if not trigger_handoff else "Tu consulta necesita revisión del equipo."
 
