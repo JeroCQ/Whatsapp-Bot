@@ -339,7 +339,7 @@ def requests_full_catalog_pdf(text: str) -> bool:
 def requests_general_products(text: str) -> bool:
     normalized = _normal(text).strip(" .¿?¡!,")
     return bool(re.fullmatch(
-        r"(?:(?:hola|buenas)[\s,!]+)?(?:que\s+(?:(?:productos|opciones)\s+)?(?:tienen|venden|ofrecen|manejan)|"
+        r"(?:(?:hola|buenas)[\s,!]+)?(?:que\s+(?:(?:productos|opciones)\s+)?(?:tienen|tienes|venden|vendes|ofrecen|ofreces|manejan|manejas)|"
         r"(?:(?:me|nos)\s+)?(?:pueden\s+)?(?:envia\w*\s+|manda\w*\s+|ver\s+)?"
         r"(?:la\s+)?lista\s+de\s+(?:productos|precios))(?:\s+por favor)?",
         normalized,

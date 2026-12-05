@@ -438,13 +438,16 @@ def update_follow_up_preferences(phone_number, values):
         supabase.table("conversation_states").update(allowed).eq("phone_number", phone_number).execute()
 
 
-def update_conversation_memory(phone_number: str, customer_data: dict, order_summary: str):
+def update_conversation_memory(phone_number: str, customer_data: dict, order_summary: str, *, control_version=None):
     """Persist checkout facts so they survive context windows and handoffs."""
     try:
-        supabase.table("conversation_states").update({
+        query = supabase.table("conversation_states").update({
             "customer_data": customer_data or {},
             "order_summary": order_summary or None,
-        }).eq("phone_number", phone_number).execute()
+        }).eq("phone_number", phone_number)
+        if type(control_version) is int:
+            query = query.eq("crm_control_version", control_version).eq("crm_control_phase", "ai").eq("is_paused", False)
+        query.execute()
     except Exception as e:
         print(f"[MEMORY WARN] No se pudo guardar memoria estructurada: {e}")
 
@@ -488,17 +491,14 @@ def claim_follow_up(phone_number: str, token: str) -> bool:
         return False
 
 
-def get_message_logs(phone_number: str, limit: int = 6):
+def get_message_logs(phone_number: str, limit: int = 6, *, reply_context=False):
     """Recupera los últimos N mensajes para darle contexto a Gemini."""
     try:
         bounded_limit = max(1, min(int(limit), 50))
-        res = supabase.table("message_logs") \
-            .select("role,content,created_at,id,metadata") \
-            .eq("phone_number", phone_number) \
-            .order("created_at", desc=True) \
-            .order("id", desc=True) \
-            .limit(bounded_limit) \
-            .execute()
+        query = supabase.table("message_logs").select("role,content,created_at,id,metadata").eq("phone_number", phone_number)
+        if reply_context:
+            query = query.or_("metadata->>source.is.null,metadata->>source.neq.crm_delivery")
+        res = query.order("created_at", desc=True).order("id", desc=True).limit(bounded_limit).execute()
         rows = list(reversed(res.data)) if res.data else []
         # A CRM reset keeps source/audit rows intact but starts new bot context.
         reset = max((i for i, row in enumerate(rows)

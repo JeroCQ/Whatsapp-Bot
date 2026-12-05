@@ -55,6 +55,56 @@ def routed_bot(monkeypatch, request):
     return route, pauses
 
 
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_replies_to_a_correction_without_reasking_the_known_location(routed_bot, monkeypatch):
+    route, pauses = routed_bot
+    message = "Ya te dije que es Valle de Lili. ¿Se pueden preparar en la waflera?"
+    messages = [
+        {"role": "user", "content": "Barrio: Valle de Lili"},
+        {"role": "model", "content": "¿En qué barrio te encuentras?"},
+        {"role": "user", "content": message},
+    ]
+    monkeypatch.setattr(route.module, "get_message_logs", lambda *_, **kwargs: messages if kwargs["reply_context"] else [])
+    turn = route(message, {"response": "Sí, puedes prepararlas en una waflera. ¿En qué barrio estás?"})
+
+    assert "puedes prepararlas en una waflera" in turn.response
+    assert "barrio" not in turn.response.lower()
+    assert "known_fact_request_removed" in turn.reply_quality
+    assert turn.follow_up_message == "" and not pauses
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_reuses_the_verified_cart_after_a_preparation_question(routed_bot, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    route, pauses = routed_bot
+    module = route.module
+    now = datetime.now(timezone.utc)
+    messages = [
+        {"role": "user", "content": "Quiero un brownie", "id": 1, "created_at": (now - timedelta(minutes=3)).isoformat()},
+        {"role": "user", "content": "En Valle de Lili", "id": 2, "created_at": (now - timedelta(minutes=2)).isoformat()},
+    ]
+    monkeypatch.setattr(module, "get_message_logs", lambda *_, **kwargs: messages if kwargs["reply_context"] else [])
+    memory = {}
+    monkeypatch.setattr(module, "update_conversation_memory", lambda _, facts, summary, **kw: memory.update(facts))
+    selected = {"items": [{"product": "Brownie Keto sin azucar 120gr", "packs": 1, "evidence": "Quiero un brownie"}],
+                "destination": "Valle de Lili"}
+    quote = route("En Valle de Lili", {"response": "El total de tu pedido", "checkout": selected})
+    assert "Total: $33.000 COP" in quote.response and memory["_tanaka_checkout"]["anchor_id"] == 2
+
+    messages.extend([
+        {"role": "system", "content": "RESOLVED: CRM case closed; AI control restored."},
+        {"role": "user", "content": "¿Cómo se conserva?", "id": 3, "created_at": now.isoformat()},
+        {"role": "model", "content": "El brownie se conserva refrigerado."},
+        {"role": "user", "content": "¿Cuánto es en total?", "id": 4, "created_at": now.isoformat()},
+    ])
+    monkeypatch.setattr(module, "get_or_create_customer_state", lambda *_: {"is_paused": False, "customer_data": memory})
+    monkeypatch.setattr(module, "_call_gemini", lambda *_: pytest.fail("A validated order already supplies the total"))
+    reused = module.process_message_logic("57300", "¿Cuánto es en total?")
+    assert "Total: $33.000 COP" in reused.response
+    assert reused.reply_quality == ("verified_order_reused",) and not pauses
+
+
 @pytest.mark.parametrize("routed_bot", ["tanaka", "memos", "velvet", "briosos"], indirect=True)
 @pytest.mark.parametrize("question", ["Qué productos tienes?", "Tienes catálogo?"])
 def test_new_customer_request_is_not_cancelled_by_historical_delivery(routed_bot, monkeypatch, question):

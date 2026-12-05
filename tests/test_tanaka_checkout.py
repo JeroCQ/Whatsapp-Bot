@@ -1,8 +1,9 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import unittest
 
 from tanaka_checkout import (
-    QUOTE_UNAVAILABLE, asks_order_total, order_customer_text, quote_and_clarification,
+    QUOTE_UNAVAILABLE, asks_order_total, checkout_snapshot_is_current, checkout_snapshot_was_changed,
+    order_customer_text, quote_and_clarification, quote_with_snapshot, reuse_checkout_snapshot,
     safe_quote_clarification, selected_bold_transfer, validated_quote,
 )
 
@@ -52,6 +53,18 @@ def test_order_evidence_keeps_earlier_choices_in_current_order_only():
         {"role": "model", "content": "También tenemos pandebonos"},
     ]
     assert order_customer_text(history, "Sí, de 10") == "Un paquete de almojábanas\nSí, de 10"
+    assert order_customer_text([*history, {"role": "user", "content": "Quiero otro pedido"}], "Una arepa") == "Una arepa"
+    assert order_customer_text([*history, {"role": "user", "content": "Quisiera hacer otro pedido"}], "Una arepa") == "Una arepa"
+
+
+def test_quote_does_not_use_old_named_product_evidence_after_a_clear_removal():
+    now = datetime(2026, 12, 5, tzinfo=timezone.utc)
+    first_choice = "Quiero el brownie de 120 gramos"
+    draft = {"items": [{"product": "Brownie Keto sin azucar 120gr", "packs": 1, "evidence": first_choice}],
+             "destination": "Recogida"}
+    customer = first_choice + "\nQuita el brownie"
+    assert validated_quote(draft, TARIFF, customer, now) is None
+    assert "Total: $23.000 COP" in validated_quote(draft, TARIFF, customer + "\nSí, agrega el brownie", now)
 
 
 def test_quote_fallback_rejects_payment_jargon_and_a_repeated_question():
@@ -125,14 +138,51 @@ def test_return_to_ai_keeps_the_same_total_with_a_draft_or_a_recap():
     assert conversational == structured
 
 
+def test_verified_checkout_snapshot_reprices_only_the_unchanged_current_order():
+    now = datetime(2026, 12, 5, 16, tzinfo=timezone.utc)
+
+    def turn(source_id, role, text):
+        return {"id": source_id, "created_at": (now + timedelta(seconds=source_id)).isoformat(),
+                "role": role, "content": text}
+
+    initial = [turn(1, "user", "Quiero FitBonos x20"), turn(2, "user", "En Valle de Lili")]
+    draft = {"items": [{"product": "FitBonos x20", "packs": 1, "evidence": "Quiero FitBonos x20"}],
+             "destination": "Valle de Lili"}
+    quote, _, snapshot = quote_with_snapshot(draft, TARIFF, order_customer_text(initial, "En Valle de Lili"),
+                                              now + timedelta(seconds=3), history=initial, current_text="En Valle de Lili")
+    assert "Total: $53.000 COP" in quote
+    assert snapshot["items"] == [{"product": "Fitbono: Pandebono Saludable Con Chia x 20und", "packs": 1}]
+    assert snapshot["destination"] == "Valle de Lili" and snapshot["anchor_id"] == 2
+
+    total = "¿Cuánto pago en total?"
+    later = [*initial, turn(3, "system", "RESOLVED: CRM case closed; AI control restored."),
+             turn(4, "user", "¿Cómo se preparan?"), turn(5, "user", total)]
+    observed = now + timedelta(seconds=8)
+    assert not checkout_snapshot_was_changed(snapshot, TARIFF, history=later, current_text=total)
+    reply = reuse_checkout_snapshot(snapshot, total, TARIFF.replace("$43.000", "$46.000"), observed, history=later)
+    assert "Total: $56.000 COP" in reply
+    assert reuse_checkout_snapshot(snapshot, "¿Cómo se preparan?", TARIFF, observed, history=later) is None
+    assert not checkout_snapshot_is_current(snapshot, TARIFF, observed, history=later[2:])
+
+    change = [*later, turn(6, "user", "Mejor recoger"), turn(7, "user", total)]
+    assert checkout_snapshot_was_changed(snapshot, TARIFF, history=change, current_text=total)
+    assert reuse_checkout_snapshot(snapshot, total, TARIFF, observed, history=change) is None
+
+    offer = [*later[:4], turn(5, "model", "Tiene queso. ¿Te agrego un brownie?"),
+             turn(6, "user", "Sí"), turn(7, "user", total)]
+    assert reuse_checkout_snapshot(snapshot, total, TARIFF, observed, history=offer) is None
+
+
 def load_tests(_loader, _standalone, _pattern):
     """Run the existing checkout regressions with the production Python dependencies."""
     checks = (
         test_itemized_retail_quote_rejects_product_the_customer_did_not_order,
         test_order_evidence_keeps_earlier_choices_in_current_order_only,
+        test_quote_does_not_use_old_named_product_evidence_after_a_clear_removal,
         test_quote_fallback_rejects_payment_jargon_and_a_repeated_question,
         test_natural_order_accepts_a_short_pack_choice_and_uses_the_confirmed_zone,
         test_red_velvet_cannot_multiply_a_singular_order_by_a_model_quantity,
         test_return_to_ai_keeps_the_same_total_with_a_draft_or_a_recap,
+        test_verified_checkout_snapshot_reprices_only_the_unchanged_current_order,
     )
     return unittest.TestSuite(unittest.FunctionTestCase(check) for check in checks)

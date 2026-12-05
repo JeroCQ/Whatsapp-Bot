@@ -1861,8 +1861,10 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                 and not delivered_files and ai_turn.response):
             ai_turn.response = without_unsent_file_claims(ai_turn.response)
         if ai_turn.response:
+            quality = getattr(ai_turn, "reply_quality", ())
             send_whatsapp_message(sender_phone, ai_turn.response)
-            save_message_log(sender_phone, "model", ai_turn.response)
+            with message_trace(**({"reply_quality_v1": list(quality)} if quality else {})):
+                save_message_log(sender_phone, "model", ai_turn.response)
             primary_delivered = True
         if not use_carousel and not ai_turn.send_files_before_response:
             for file_id in ai_turn.requested_files:
