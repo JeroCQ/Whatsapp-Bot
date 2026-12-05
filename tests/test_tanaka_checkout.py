@@ -77,6 +77,11 @@ def test_natural_order_accepts_a_short_pack_choice_and_uses_the_confirmed_zone()
     quote, _ = quote_and_clarification(None, instruction, updated, now, history=history, recap=recap)
     assert "Domicilio — $20.000" in quote and "Total: $86.000 COP" in quote
 
+    first_cart = [*history[:3], {"role": "model", "content": "Anotado el paquete de FitBonos por 20 unidades."}]
+    quote, _ = quote_and_clarification({"items": []}, instruction, order_customer_text(first_cart, "En Valle de Lili"),
+                                       now, history=first_cart, recap="Para confirmar tu pago.")
+    assert "Total: $53.000 COP" in quote
+
 
 def test_red_velvet_cannot_multiply_a_singular_order_by_a_model_quantity():
     instruction = Path("src/clients/tanaka/system_instruction.txt").read_text(encoding="utf-8")

@@ -286,7 +286,7 @@ def quote_and_clarification(draft, instruction, customer_text, now, *, history=(
         return None, "¿Me confirmas el municipio o el barrio de la nueva entrega?"
     active_history = active_order_history(history)
     fit_size = _fitbonos_choice(active_history)
-    if not draft and recap:
+    if recap and (not draft or isinstance(draft, dict) and not draft.get("items")):
         items = _recap_items(recap, tariff) or next((found for row in reversed(active_history)
             if row.get("role") in {"model", "asesor"}
             and (row.get("metadata") or {}).get("delivery_status") not in {"failed", "unknown", "cancelled"}

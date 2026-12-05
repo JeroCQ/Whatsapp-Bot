@@ -810,6 +810,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             checkout = ai_data.get("checkout")
             is_link_checkout = bool(re.search(r"\b(?:enlace|link)\s+de\s+pago\b|\bpag\w*\s+por\s+link\b", _payment_text(response_text)))
             wants_total = asks_order_total(text)
+            confirmed_zone = bool(selected_delivery_zone(text, SYSTEM_INSTRUCTION))
             wants_checkout = wants_total or re.search(
                 r"\b(?:cuanto\s+(?:debo|tengo que)\s+(?:pagar|transferir)|"
                 r"total\s+(?:de\s+)?(?:mi|el)\s+pedido|pago\s+por\s+transferencia|voy\s+a\s+transferir)\b",
@@ -824,11 +825,11 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             elif is_link_checkout and contains_payment_coordinates(response_text):
                 response_text = "El link de pago tiene un recargo del 2,5 %. Confirmemos el importe y el enlace antes de pagar."
                 ai_data["follow_up_message"] = ""
-            elif not is_link_checkout and (payable or wants_total or (checkout and wants_checkout)):
+            elif not is_link_checkout and (payable or wants_total or (checkout and (wants_checkout or confirmed_zone))):
                 customer_text = order_customer_text(history, text)
                 quote, clarification = quote_and_clarification(
                     checkout, SYSTEM_INSTRUCTION, customer_text, colombia_now, history=history,
-                    recap=response_text if wants_total and not trigger_handoff else "",
+                    recap=response_text if (wants_total or confirmed_zone) and not trigger_handoff else "",
                 )
                 if quote:
                     next_step = _tanaka_quote_next_step(customer_text, SYSTEM_INSTRUCTION, checkout,
