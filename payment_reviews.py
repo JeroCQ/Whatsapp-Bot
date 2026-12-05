@@ -9,7 +9,7 @@ from human_support import uses_crm
 
 logger = logging.getLogger(__name__)
 FIELDS = "id,phone_number,role,content,created_at,event_key,metadata"
-NOTICE = "Gracias. Ya verificamos el abono de tu comprobante. Seguimos con tu pedido."
+NOTICE = "Ya verificamos el abono de tu comprobante. El equipo revisará los productos y registrará la orden."
 REVIEW_SOURCE = "payment_review"
 NOTICE_SOURCE = "payment_review_notice"
 NOTICE_STATUS = {"accepted": "sent", "sent": "sent", "delivered": "sent", "read": "sent", "failed": "failed"}
@@ -76,6 +76,7 @@ def mark_review(storage, business, phone, source_id, decision, actor):
     data = {"status": decision, "actor": actor}
     if decision == "verified":
         data["notice_status"] = "queued"
+        data["order_registration_required"] = True
     review, created = _write(storage, business, phone, source_id, key, REVIEW_SOURCE, data)
     if not review:
         raise PaymentReviewError("payment_review_not_saved", 503)
