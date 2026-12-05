@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from crm_service.classification import timestamp
 from crm_service.models import Agent, CRMConversation, NotificationEvent, PushDelivery, PushSubscription, ReadState, SourceConversation, now
+from crm_service.payment_reviews import payment_review_pending
 from crm_service.routing import attention_lock, attention_queue
 from crm_service.settings import Settings
 
@@ -50,6 +51,9 @@ def compact_text(value: Any, limit: int) -> str:
 def notice_snapshot(source: SourceConversation, messages: list[dict[str, Any]], kind: str) -> dict[str, Any]:
     incoming = max((m for m in messages if m.get("role") == "user"),
                    key=lambda m: int(m["id"]), default={})
+    if kind == "payment_review":
+        return {"kind": kind, "reason": "Hay un comprobante por verificar", "preview": "Revisa el abono en la cuenta del negocio.",
+                "message_id": int(incoming.get("id", 0))}
     raw = compact_text(source.state.get("handoff_reason") or source.handoff.get("reason"), 220)
     code, _, detail = raw.partition(":")
     reasons = {"B2B_HIGH_VALUE": "Solicitud de compra al por mayor", "USER_REQUEST": "El cliente pidió un asesor",
@@ -72,7 +76,8 @@ def notice_content(session: Session, event: NotificationEvent, crm: CRMConversat
     kind = snapshot.get("kind", "handoff")
     brand = {"memos": "Memo’s", "briosos": "Briosos", "tanaka": "Tanaka", "velvet": "Velvet"}.get(event.business_id, event.business_id)
     name = compact_text(source.name if source else "", 60) or event.phone_number
-    title = ("Nuevo caso · " if kind == "handoff" else "Caso transferido · " if kind == "transfer" else "") + brand + " · " + name
+    prefix = {"handoff": "Nuevo caso · ", "transfer": "Caso transferido · ", "payment_review": "Pago por verificar · "}
+    title = prefix.get(kind, "") + brand + " · " + name
     reason = compact_text(snapshot.get("reason") or (source.state.get("handoff_reason") if source else ""), 220)
     reason = reason or "Motivo no informado por el bot"
     preview = compact_text(snapshot.get("preview"), 180) or "El cliente necesita atención humana."
@@ -179,9 +184,13 @@ def preference(agent: Agent, business: str, channel: str) -> bool:
 
 def event_snapshot(crm: CRMConversation | None, event: NotificationEvent) -> dict[str, Any] | None:
     """Resolve an event from the current human assignment cycle."""
-    if not crm or crm.classification.get("in_human_inbox") is False or crm.classification.get("notification_on_hold") is False:
+    if not crm:
         return None
     snapshot = crm.classification.get("notification_events", {}).get(str(event.transition))
+    if snapshot is not None and snapshot.get("kind") == "payment_review":
+        return snapshot
+    if crm.classification.get("in_human_inbox") is False or crm.classification.get("notification_on_hold") is False:
+        return None
     if snapshot is not None:
         return snapshot
     # Legacy projections have only one snapshot. Never replay an older legacy event.
@@ -197,6 +206,10 @@ def notification_allowed(session: Session, event: NotificationEvent, agent: Agen
     crm = session.get(CRMConversation, (event.business_id, event.phone_number))
     snapshot = event_snapshot(crm, event)
     if crm is None or snapshot is None:
+        return False
+    if snapshot.get("kind") == "payment_review" and not payment_review_pending(
+        session, event.business_id, event.phone_number, int(snapshot.get("message_id", 0)),
+    ):
         return False
     if snapshot.get("kind") == "message":
         read = session.get(ReadState, (event.business_id, event.phone_number, agent.profile))
