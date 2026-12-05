@@ -26,6 +26,7 @@ from crm_service.models import (
 )
 from crm_service.routing import QUEUE_ROUTING_VERSION, project_queue
 from crm_service.notifications import NOTICE_MAX_AGE, notice_snapshot
+from crm_service.payment_reviews import DECISIONS, REVIEW_SOURCES, receipt_metadata_candidate
 from crm_service.settings import Business, Settings
 from crm_service.source import SourceFailure
 
@@ -64,10 +65,14 @@ def project_notification_events(source, previous, result, messages, transition, 
     result["notification_incoming_id"] = max(previous_incoming, incoming[-1]["id"] if incoming else 0)
     if previous.get("notification"):
         result["notification"] = previous["notification"]
-    snapshots = {}
-    if on_hold and not entering and not queue_changed:
-        snapshots = {key: snapshot for key, snapshot in (previous.get("notification_events") or {}).items()
-                     if cutoff <= timestamp(snapshot.get("created_at"))}
+    reviewed = {str(evidence.get("source_message_id")) for row in messages if row["role"] == "system"
+                and row["metadata"].get("source") in REVIEW_SOURCES
+                and isinstance(evidence := row["metadata"].get("payment_review"), dict)
+                and evidence.get("status") in DECISIONS}
+    snapshots = {key: snapshot for key, snapshot in (previous.get("notification_events") or {}).items()
+                 if cutoff <= timestamp(snapshot.get("created_at")) and not queue_changed and (
+                     str(snapshot.get("message_id")) not in reviewed if snapshot.get("kind") == "payment_review"
+                     else on_hold and not entering)}
 
     pending = []
     if emit and on_hold:
@@ -87,6 +92,14 @@ def project_notification_events(source, previous, result, messages, transition, 
                        and cutoff <= timestamp(row["created_at"]))
 
     emitted: list[tuple[int, datetime]] = []
+    if emit:
+        payments = [row for row in incoming if row["id"] > previous_incoming
+                    and cutoff <= timestamp(row["created_at"]) and str(row["id"]) not in reviewed
+                    and receipt_metadata_candidate(row["metadata"], source.business_id, source.phone_number)]
+        payment_ids = {row["id"] for row in payments}
+        pending = [(kind, preview) for kind, preview in pending if kind != "message" or preview[0]["id"] not in payment_ids]
+        pending.extend(("payment_review", [row]) for row in payments)
+
     for kind, preview in pending:
         transition += 1
         event_time = moment + timedelta(microseconds=len(emitted))

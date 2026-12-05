@@ -59,6 +59,7 @@ from crm_service.notifications import endpoint_allowed, endpoint_hash, preferenc
 from crm_service.payment_reviews import (
     BIGINT_MAX,
     candidate as payment_candidate,
+    dispatch_payment_clause,
     payment_reviews,
     pending_payment_clause,
     project_confirmed_review,
@@ -235,6 +236,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session: Session, principal: Actor, source: SourceConversation, crm: CRMConversation,
         counts: tuple[int, int] | None = None,
         payment_review: dict[str, Any] | None = None,
+        human_attention_list: bool = False,
     ) -> dict[str, Any]:
         classification = dict(crm.classification)
         if classification.get("bucket") == "human_active":
@@ -244,6 +246,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 priority_reason="human_waiting_customer",
                 attention_since=None,
             )
+        if human_attention_list and (classification.get("bucket") != "awaiting_human" or classification.get("in_human_inbox") is False):
+            classification.update(bucket="awaiting_human", in_human_inbox=True)
+            if payment_review and payment_review.get("status") == "verified":
+                payment_review = {**payment_review, "dispatch_pending": True}
         since = classification.get("attention_since")
         classification["waiting_seconds"] = (
             max(0, int((now() - timestamp(since)).total_seconds())) if since else 0
@@ -734,14 +740,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             query = query.where(attention_queue_expression() == attention_queue)
         if payment_pending:
             query = query.where(pending_payment_clause())
-        if bucket != "all":
-            query = query.where(
-                CRMConversation.bucket.in_(["awaiting_human", "human_active"])
-                if bucket in {"awaiting_human", "human_active"}
-                else CRMConversation.bucket == bucket
-            )
-            if bucket in {"awaiting_human", "human_active"}:
-                query = query.where(CRMConversation.classification["in_human_inbox"].as_boolean().is_distinct_from(False))
+        human_attention_list = bucket in {"awaiting_human", "human_active"}
+        if human_attention_list:
+            query = query.where(or_(
+                and_(CRMConversation.bucket.in_(["awaiting_human", "human_active"]),
+                     CRMConversation.classification["in_human_inbox"].as_boolean().is_distinct_from(False)),
+                pending_payment_clause(),
+                dispatch_payment_clause(),
+            ))
+        elif bucket != "all":
+            query = query.where(CRMConversation.bucket == bucket)
         activity = func.coalesce(
             select(SourceMessage.created_at)
             .where(
@@ -817,7 +825,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         items = [
             {**display(session, principal, source, crm,
                        counts.get((source.business_id, source.phone_number), (0, 0)),
-                       reviews.get((source.business_id, source.phone_number))),
+                       reviews.get((source.business_id, source.phone_number)), human_attention_list=human_attention_list),
              "last_activity_at": timestamp(activity_at).isoformat() if activity_at != timestamp(None) else None}
             for source, crm, activity_at in rows[:limit]
         ]
@@ -1164,6 +1172,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         agent = session.get(Agent, principal.profile)
         allowed = [b for b in principal.businesses if agent and preference(agent, b, "in_app")]
+        snapshot_kind = CRMConversation.classification["notification_events"][cast(NotificationEvent.transition, String)]["kind"].as_string()
         query = (
             select(NotificationEvent, CRMConversation, SourceConversation)
             .select_from(NotificationEvent)
@@ -1174,9 +1183,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             .where(NotificationEvent.business_id.in_(allowed))
             .where(or_(
                 CRMConversation.transition == NotificationEvent.transition,
-                CRMConversation.classification["notification_events"][cast(NotificationEvent.transition, String)]["kind"].as_string().is_not(None),
+                snapshot_kind.is_not(None),
             ))
-            .where(queue_clause(principal), CRMConversation.classification["in_human_inbox"].as_boolean().is_distinct_from(False))
+            .where(queue_clause(principal), or_(
+                CRMConversation.classification["in_human_inbox"].as_boolean().is_distinct_from(False),
+                snapshot_kind == "payment_review",
+            ))
             .where(NotificationEvent.created_at >= timestamp(agent.preferences.get("_crm_operator", {}).get("since") if agent else None))
             .order_by(NotificationEvent.created_at.desc(), NotificationEvent.id)
             .offset(offset)

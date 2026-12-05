@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from sqlalchemy import String, cast, func, select, true, tuple_
+from sqlalchemy import DateTime, String, and_, cast, func, or_, select, true, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 
@@ -24,15 +24,18 @@ def candidate_clause(message):
 
 
 def candidate(message: SourceMessage) -> bool:
-    data = message.message_metadata
+    return message.role == "user" and receipt_metadata_candidate(message.message_metadata, message.business_id, message.phone_number)
+
+
+def receipt_metadata_candidate(data, business, phone) -> bool:
     photo = data.get("photo_triage") if isinstance(data, dict) else None
     attachments = data.get("attachments") if isinstance(data, dict) else None
     return bool(
-        message.role == "user" and isinstance(photo, dict) and photo.get("kind") == "possible_receipt"
+        isinstance(photo, dict) and photo.get("kind") == "possible_receipt"
         and data.get("payment_review_required") is True and isinstance(attachments, list)
         and any(
             isinstance(asset, dict) and asset.get("kind") == "image" and asset.get("availability") == "ready"
-            and asset.get("business_id") == message.business_id and asset.get("phone_number") == message.phone_number
+            and asset.get("business_id") == business and asset.get("phone_number") == phone
             and isinstance(asset.get("id"), str) and bool(asset["id"])
             for asset in attachments
         )
@@ -60,6 +63,36 @@ def pending_payment_clause():
         receipt.phone_number == CRMConversation.phone_number,
         *candidate_clause(receipt),
         ~resolved,
+    ).correlate(CRMConversation).exists()
+
+
+def payment_review_pending(session: Session, business: str, phone: str, source_id: int) -> bool:
+    receipt = session.get(SourceMessage, (business, source_id))
+    if receipt is None or receipt.phone_number != phone or not candidate(receipt):
+        return False
+    linked = select(SourceMessage.source_id).where(
+        SourceMessage.business_id == business, SourceMessage.phone_number == phone, SourceMessage.source_id > source_id,
+        SourceMessage.role == "system", SourceMessage.message_metadata["source"].as_string().in_(REVIEW_SOURCES),
+        SourceMessage.message_metadata["payment_review"]["source_message_id"].as_string() == str(source_id),
+        SourceMessage.message_metadata["payment_review"]["status"].as_string().in_(DECISIONS),
+    ).limit(1)
+    return session.scalar(linked) is None
+
+
+def dispatch_payment_clause():
+    """A recorded payment remains actionable until the human work is released."""
+    receipt, decision, close = aliased(SourceMessage), aliased(SourceMessage), aliased(SourceMessage)
+    release_at = cast(CRMConversation.classification["inbox_release"]["at"].as_string(), DateTime(timezone=True))
+    closed = select(1).where(
+        close.business_id == decision.business_id, close.phone_number == decision.phone_number,
+        close.source_id > decision.source_id, close.role == "system",
+        close.message_metadata["source"].as_string().in_(("crm_close", "crm_reset")),
+    ).correlate(decision).exists()
+    return select(1).select_from(receipt).join(decision, and_(*linked_decision(decision, receipt))).where(
+        receipt.business_id == CRMConversation.business_id, receipt.phone_number == CRMConversation.phone_number,
+        *candidate_clause(receipt), decision.message_metadata["source"].as_string() == "payment_review",
+        decision.message_metadata["payment_review"]["status"].as_string() == "verified",
+        or_(release_at.is_(None), decision.created_at > release_at), ~closed,
     ).correlate(CRMConversation).exists()
 
 
