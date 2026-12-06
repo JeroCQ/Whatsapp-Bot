@@ -908,6 +908,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             extras["commercial_history"]["recent_usage"] = usage_metrics(session, business_id, present - timedelta(days=30), present, phone_number)
         messages = [serialize_message(m) for m in reversed(rows[:limit])]
         payment_review = payment_reviews(session, [(business_id, phone_number)]).get((business_id, phone_number))
+        if payment_review and payment_review["status"] == "verified" and not payment_review.get("order_reference"):
+            payment_review["dispatch_pending"] = bool(session.scalar(select(dispatch_payment_clause()).where(
+                CRMConversation.business_id == business_id, CRMConversation.phone_number == phone_number,
+            )))
         if cursor is None:
             analysis = extras.get("customer_analysis") or {}
             customer_data = source.state.get("customer_data") or {}

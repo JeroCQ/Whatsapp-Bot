@@ -76,6 +76,29 @@ def test_health_ready_and_capabilities(client):
     assert caps["manual_handoff_enabled"] is False and caps["send_messages"] is False
 
 
+def test_conversation_detail_shows_verified_order_work_separately_from_ai_control(client, sessions):
+    from crm_service.models import CRMConversation, SourceConversation, SourceMessage, now
+
+    with sessions.begin() as session:
+        case = ("tanaka", "573001")
+        source = session.get(SourceConversation, case)
+        source.state = {"crm_control_phase": "ai", "is_paused": False}
+        crm = session.get(CRMConversation, case)
+        crm.bucket = "ai_active"
+        crm.classification = {**crm.classification, "bucket": "ai_active", "in_human_inbox": False}
+        session.add(SourceMessage(business_id=case[0], phone_number=case[1], source_id=20, role="user", created_at=now(),
+                                  message_metadata={"payment_review_required": True, "photo_triage": {"kind": "possible_receipt"}}))
+        session.add(SourceMessage(business_id=case[0], phone_number=case[1], source_id=21, role="system", created_at=now(),
+                                  message_metadata={"source": "payment_review", "payment_review": {
+                                      "status": "verified", "source_message_id": 20, "order_registration_required": True,
+                                  }}))
+    response = client.get("/v1/conversations/tanaka/573001")
+    assert response.status_code == 200
+    case = response.json()
+    assert case["bucket"] == "ai_active" and case["source_state"]["crm_control_phase"] == "ai"
+    assert case["payment_review"]["dispatch_pending"] is True
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
