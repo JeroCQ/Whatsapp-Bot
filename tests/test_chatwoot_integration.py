@@ -33,6 +33,7 @@ sys.modules.setdefault("bot", fake_bot)
 import main
 import chatwoot_api
 from provider_errors import ProviderError
+from file_catalog import PresavedFile
 
 
 @pytest.fixture(autouse=True)
@@ -262,6 +263,33 @@ def test_authenticated_manual_handoff_creates_chatwoot_conversation(monkeypatch)
 
     assert response.status_code == 200
     assert response.json() == {"ok": True, "status": "created", "conversation_id": 456}
+
+
+def test_photo_portfolio_shares_only_the_missing_photo_link_or_complete_pdf(monkeypatch):
+    missing = "catalogo_arepas_1"
+    primary = "catalogo_tanaka"
+    another_photo = "catalogo_postres"
+    png = "https://example.test/catalogo_arepas_1.png"
+    pdf = "https://example.test/catalogo_tanaka.pdf"
+    monkeypatch.setattr(main.config, "BUSINESS_ID", "tanaka")
+    monkeypatch.setattr(main, "FILE_CATALOG", {
+        missing: PresavedFile(missing, "Arepas", "image"),
+        another_photo: PresavedFile(another_photo, "Postres", "image"),
+        primary: PresavedFile(primary, "PDF", "document", portfolio_photo_ids=(missing, another_photo)),
+    })
+    assets = {missing: (png, "image/png", "image", "png"), primary: (pdf, "application/pdf", "document", "pdf")}
+    monkeypatch.setattr(main, "current_catalog_for_whatsapp", assets.get)
+    sent = []
+    monkeypatch.setattr(main, "send_whatsapp_message", lambda phone, text: sent.append(text) or True)
+    monkeypatch.setattr(main, "save_message_log", lambda *args: None)
+    assert main.share_portfolio_fallback("57300", [missing])
+    assert png in sent[0] and pdf not in sent[0]
+    assert main.share_portfolio_fallback("57300", [missing, another_photo])
+    assert pdf in sent[1]
+    assert main.share_portfolio_fallback("57300", [primary])
+    assert pdf in sent[2]
+    assert not main.share_portfolio_fallback("57300", ["catalogo_ingredientes"])
+    assert len(sent) == 3
 
 
 def test_bulk_catalog_recovery_requires_explicit_confirmation():
@@ -1787,6 +1815,94 @@ def direct_response_recovery(monkeypatch):
     monkeypatch.setattr(main, "mark_webhook_event_processed", lambda *args, **kwargs: observed["marked"].append((args, kwargs)))
     monkeypatch.setattr(main, "schedule_follow_up_sequence", lambda *args, **kwargs: pytest.fail("failed response cannot schedule followups"))
     return state, observed
+
+
+@pytest.mark.parametrize("file_id, media_type, extension", [
+    ("catalogo_tanaka", "document", "pdf"),
+    ("catalogo_arepas", "image", "jpg"),
+])
+def test_tanaka_catalog_rejection_shares_link_without_pausing_or_resending_attachment(
+        monkeypatch, direct_response_recovery, file_id, media_type, extension):
+    _, observed = direct_response_recovery
+    pdf, photo = "catalogo_tanaka", "catalogo_arepas"
+    url = f"https://example.test/{file_id}.{extension}"
+    monkeypatch.setattr(main.config, "BUSINESS_ID", "tanaka")
+    monkeypatch.setattr(main, "uses_crm", lambda *_: False)
+    monkeypatch.setattr(main, "FILE_CATALOG", {
+        pdf: PresavedFile(pdf, "PDF", "document", media_id="pdf-test", portfolio_photo_ids=(photo,)),
+        photo: PresavedFile(photo, "Arepas", "image", media_id="photo-test"),
+    })
+    monkeypatch.setattr(main, "current_catalog_for_whatsapp", lambda key: (url, "", media_type, extension) if key == file_id else None)
+    turn = types.SimpleNamespace(response="", requested_files=[file_id],
+        send_files_before_response=True, follow_up_message="")
+    monkeypatch.setattr(main, "process_message_logic", lambda *args, **kwargs: turn)
+    monkeypatch.setattr(main, "schedule_follow_up_sequence", lambda *args, **kwargs: None)
+
+    def post(*args, **kwargs):
+        payload = kwargs["json"]
+        observed["posts"].append(payload)
+        if payload["type"] == media_type:
+            return Response(400, {"error": {"code": 2, "message": "Service temporarily unavailable"}})
+        return Response(200, {"messages": [{"id": "wamid.link"}]})
+
+    monkeypatch.setattr(main, "post", post)
+    main.process_whatsapp_message("573001234567", "Cliente sintético", "Quiero ese archivo",
+        event_id="synthetic-catalog-rejection", customer_message_received_at=main.datetime.now(main.timezone.utc))
+
+    assert [post["type"] for post in observed["posts"]] == [media_type, "text"]
+    assert url in observed["posts"][1]["text"]["body"]
+    assert not observed["paused"]
+    assert any(content == f"Enlace de catálogo compartido: {file_id}" for _, content, _ in observed["logs"])
+    assert not any(content.startswith("ERROR enviando archivos:") for _, content, _ in observed["logs"])
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_tanaka_portfolio_is_one_carousel_then_one_question(monkeypatch, direct_response_recovery, rejected):
+    _, observed = direct_response_recovery
+    primary = "catalogo_tanaka"
+    photos = ("catalogo_arepas", "catalogo_postres")
+    question = "¿Qué productos te gustaría incluir en tu pedido de hoy?"
+    urls = {photo: f"https://example.test/{photo}.png" for photo in photos}
+    pdf = "https://example.test/catalogo_tanaka.pdf"
+    monkeypatch.setattr(main.config, "BUSINESS_ID", "tanaka")
+    monkeypatch.setattr(main, "uses_crm", lambda *_: False)
+    monkeypatch.setattr(main, "FILE_CATALOG", {
+        **{photo: PresavedFile(photo, "Ficha", "image") for photo in photos},
+        primary: PresavedFile(primary, "PDF", "document", portfolio_photo_ids=photos),
+    })
+    assets = {**{photo: (url, "image/png", "image", "png") for photo, url in urls.items()},
+              primary: (pdf, "application/pdf", "document", "pdf")}
+    monkeypatch.setattr(main, "current_catalog_for_whatsapp", lambda key, **_: assets.get(key))
+    turn = types.SimpleNamespace(response=question, requested_files=list(photos), photo_portfolio=True,
+        send_files_before_response=True, follow_up_message="")
+    monkeypatch.setattr(main, "process_message_logic", lambda *args, **kwargs: turn)
+    monkeypatch.setattr(main, "schedule_follow_up_sequence", lambda *args, **kwargs: None)
+
+    def post(url, **kwargs):
+        payload = kwargs["json"]
+        observed["posts"].append(payload)
+        if payload["type"] == "interactive":
+            assert "/v23.0/" in url
+            if rejected:
+                return Response(400, {"error": {"code": 100, "message": "Unsupported carousel"}})
+        return Response(200, {"messages": [{"id": "wamid.portfolio"}]})
+
+    monkeypatch.setattr(main, "post", post)
+    main.process_whatsapp_message("573001234567", "Cliente sintético", "Quiero ver el catálogo",
+        event_id="synthetic-photo-carousel", customer_message_received_at=main.datetime.now(main.timezone.utc))
+
+    posts = observed["posts"]
+    assert [post["type"] for post in posts] == (["interactive", "text", "text"] if rejected else ["interactive", "text"])
+    carousel = posts[0]["interactive"]
+    assert carousel["type"] == "carousel"
+    cards = carousel["action"]["cards"]
+    assert [card["card_index"] for card in cards] == [0, 1]
+    assert [card["header"]["image"]["link"] for card in cards] == list(urls.values())
+    assert all("body" not in card and card["action"]["parameters"]["display_text"] == "Ver ficha" for card in cards)
+    assert posts[-1]["text"]["body"] == question
+    assert not observed["paused"]
+    if rejected:
+        assert pdf in posts[1]["text"]["body"]
 
 
 @pytest.mark.parametrize("failure,outcome,transport_reason", [

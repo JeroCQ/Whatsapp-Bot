@@ -56,6 +56,78 @@ def routed_bot(monkeypatch, request):
 
 
 @pytest.mark.parametrize("routed_bot", ["tanaka", "memos", "velvet", "briosos"], indirect=True)
+def test_receipt_requires_human_when_no_data_is_missing(routed_bot, monkeypatch):
+    from observability import message_trace
+    from payment_reviews import __name__ as payment_module
+
+    route, pauses = routed_bot
+    module = route.module
+    monkeypatch.setattr(module, "human_handoffs_enabled", lambda *_: True)
+    monkeypatch.setattr(payment_module + ".parallel_payment_review_enabled", lambda *_: True)
+    monkeypatch.setattr(payment_module + ".payment_review_context", lambda *_: {"source_message_id": 1, "status": "pending"})
+    monkeypatch.setattr(module, "get_message_logs", lambda *_, **__: [
+        {"id": 1, "role": "user", "content": "[Imagen]", "metadata": {"source_event_id": "receipt"}},
+    ])
+    monkeypatch.setattr(module, "_call_gemini", lambda *_: types.SimpleNamespace(text=json.dumps({
+        "response": "Gracias por enviarlo.", "missing_checkout_fields": [], "trigger_handoff": False,
+    })))
+    with message_trace(source_event_id="receipt", photo_triage={"kind": "possible_receipt"}):
+        turn = module.process_message_logic("573110000100", "", is_image=True, log_inbound=False)
+    assert turn.handoff_requested and len(pauses) == 1
+    assert "revisar el abono" in turn.response and "registrará la orden" in turn.response
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_replies_to_a_correction_without_reasking_the_known_location(routed_bot, monkeypatch):
+    route, pauses = routed_bot
+    message = "Ya te dije que es Valle de Lili. ¿Se pueden preparar en la waflera?"
+    messages = [
+        {"role": "user", "content": "Barrio: Valle de Lili"},
+        {"role": "model", "content": "¿En qué barrio te encuentras?"},
+        {"role": "user", "content": message},
+    ]
+    monkeypatch.setattr(route.module, "get_message_logs", lambda *_, **kwargs: messages if kwargs["reply_context"] else [])
+    turn = route(message, {"response": "Sí, puedes prepararlas en una waflera. ¿En qué barrio estás?"})
+
+    assert "puedes prepararlas en una waflera" in turn.response
+    assert "barrio" not in turn.response.lower()
+    assert "known_fact_request_removed" in turn.reply_quality
+    assert turn.follow_up_message == "" and not pauses
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_reuses_the_verified_cart_after_a_preparation_question(routed_bot, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    route, pauses = routed_bot
+    module = route.module
+    now = datetime.now(timezone.utc)
+    messages = [
+        {"role": "user", "content": "Quiero un brownie", "id": 1, "created_at": (now - timedelta(minutes=3)).isoformat()},
+        {"role": "user", "content": "En Valle de Lili", "id": 2, "created_at": (now - timedelta(minutes=2)).isoformat()},
+    ]
+    monkeypatch.setattr(module, "get_message_logs", lambda *_, **kwargs: messages if kwargs["reply_context"] else [])
+    memory = {}
+    monkeypatch.setattr(module, "update_conversation_memory", lambda _, facts, summary, **kw: memory.update(facts))
+    selected = {"items": [{"product": "Brownie Keto sin azucar 120gr", "packs": 1, "evidence": "Quiero un brownie"}],
+                "destination": "Valle de Lili"}
+    quote = route("En Valle de Lili", {"response": "El total de tu pedido", "checkout": selected})
+    assert "Total: $33.000 COP" in quote.response and memory["_tanaka_checkout"]["anchor_id"] == 2
+
+    messages.extend([
+        {"role": "system", "content": "RESOLVED: CRM case closed; AI control restored."},
+        {"role": "user", "content": "¿Cómo se conserva?", "id": 3, "created_at": now.isoformat()},
+        {"role": "model", "content": "El brownie se conserva refrigerado."},
+        {"role": "user", "content": "¿Cuánto es en total?", "id": 4, "created_at": now.isoformat()},
+    ])
+    monkeypatch.setattr(module, "get_or_create_customer_state", lambda *_: {"is_paused": False, "customer_data": memory})
+    monkeypatch.setattr(module, "_call_gemini", lambda *_: pytest.fail("A validated order already supplies the total"))
+    reused = module.process_message_logic("57300", "¿Cuánto es en total?")
+    assert "Total: $33.000 COP" in reused.response
+    assert reused.reply_quality == ("verified_order_reused",) and not pauses
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka", "memos", "velvet", "briosos"], indirect=True)
 @pytest.mark.parametrize("question", ["Qué productos tienes?", "Tienes catálogo?"])
 def test_new_customer_request_is_not_cancelled_by_historical_delivery(routed_bot, monkeypatch, question):
     from file_catalog import PresavedFile
@@ -67,8 +139,78 @@ def test_new_customer_request_is_not_cancelled_by_historical_delivery(routed_bot
     monkeypatch.setattr(route.module, "has_successful_file_delivery", lambda *_: True)
     turn = route(question, {"response": "Te comparto nuestro catálogo. ¿Qué producto te interesa?",
                             "requested_files": [identity], "trigger_handoff": False})
+    if route.module.config.BUSINESS_ID == "tanaka" and question == "Qué productos tienes?":
+        assert not turn.requested_files and turn.response.endswith(route.module.TANAKA_PRODUCTS_OFFER)
+        return
     assert turn.requested_files == [identity]
     assert turn.send_files_before_response
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_photo_portfolio_keeps_complete_pdf_accessible(routed_bot, monkeypatch):
+    from file_catalog import PresavedFile
+    from observability import message_trace
+
+    route, pauses = routed_bot
+    module = route.module
+    pdf = "catalogo_tanaka"
+    photos = ("catalogo_empanadas", "catalogo_arepas", "catalogo_postres")
+    module.FILE_CATALOG.clear()
+    module.FILE_CATALOG[pdf] = PresavedFile(pdf, "PDF completo", "document", portfolio_photo_ids=photos)
+    module.FILE_CATALOG.update({file_id: PresavedFile(file_id, file_id, "image") for file_id in photos})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_call_gemini", lambda *a: pytest.fail("This commercial flow needs no inference"))
+        for message in ("Holaaa 👋", "¿Qué productos venden?"):
+            turn = module.process_message_logic("57300", message)
+            assert not turn.requested_files and turn.response.endswith(module.TANAKA_PRODUCTS_OFFER)
+        for message in ("Mándame el portafolio", "¿Me envías las fotos?"):
+            turn = module.process_message_logic("57300", message)
+            assert turn.requested_files == list(photos)
+            assert turn.photo_portfolio and turn.send_files_before_response
+            assert turn.response.count("?") == 1
+            assert turn.response in {module.TANAKA_PORTFOLIO_NEXT_STEP, module.TANAKA_PORTFOLIO_TODAY}
+        with message_trace(ad_topic="general"):
+            turn = module.process_message_logic("57300", "¡Hola! Quiero más información")
+        assert not turn.requested_files and turn.response.endswith(module.TANAKA_PRODUCTS_OFFER)
+        patch.setattr(module, "get_message_logs", lambda *_args, **_kwargs: [
+            {"role": "model", "content": turn.response}, {"role": "user", "content": "Sí, porfa"},
+        ])
+        accepted = module.process_message_logic("57300", "Sí, porfa")
+        assert accepted.requested_files == list(photos) and accepted.send_files_before_response
+        assert accepted.follow_up_message is None and accepted.response.endswith("?")
+        location = module.process_message_logic("57300", "Hola 👋 están en Cali?")
+        assert location.response == "Estamos en Cali, ¿y tú?" and not location.requested_files
+        for message in ("¿Qué más tienen?", "Mándame el catálogo completo", "¿Me envías el PDF?"):
+            turn = module.process_message_logic("57300", message)
+            assert turn.requested_files == [pdf]
+            assert not turn.photo_portfolio
+
+    for message, selected in (
+        ("¿Cuánto vale el yogur de frutos rojos?", [pdf]),
+        ("¿Cuánto valen las empanadas Cambray?", [photos[0]]),
+        ("¿Los postres vienen listos para comer?", []),
+        ("Hola, me interesa conocer el surtido inicial", list(reversed(photos))),
+    ):
+        turn = route(message, {"response": "Respuesta de prueba", "requested_files": selected})
+        assert turn.requested_files == (list(photos) if len(selected) > 2 else selected)
+        if selected:
+            assert turn.send_files_before_response and turn.response.count("?") == 1
+    for incoming, reply, questions in (
+        ("Quiero empanadas", "¿Las prefieres de cambray o de plátano maduro?", 1),
+        ("Quiero empanadas", "Confírmame cuántas cajas quieres.", 0),
+        ("Muchas gracias", "Con gusto.", 0),
+    ):
+        turn = route(incoming, {"response": reply, "requested_files": [photos[0]]})
+        assert reply in turn.response and turn.response.count("?") == questions
+    turn = route("¿Cuánto cuesta el brownie de 120 g?", {
+        "response": "Precio de prueba $99.000",
+        "requested_files": [photos[2]],
+        "trigger_handoff": True,
+    })
+    assert "$23.000" in turn.response and "$99.000" not in turn.response
+    assert turn.requested_files == [photos[2]]
+    assert pauses == []
 
 
 def test_no_attachment_claim_remains_when_an_incidental_file_is_not_sent(routed_bot, monkeypatch):
@@ -78,6 +220,79 @@ def test_no_attachment_claim_remains_when_an_incidental_file_is_not_sent(routed_
                           "requested_files": ["catalogo_memos"], "trigger_handoff": False})
     assert turn.requested_files == []
     assert "Te comparto" not in turn.response and "$10.000" in turn.response
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_withholds_unchecked_transfer_total(routed_bot):
+    route, pauses = routed_bot
+    turn = route("Llevo un yogur de frutos rojos y una arepa de yuca. Pago por transferencia.", {
+        "response": "El total de tu compra es $56.500. Por favor envía el comprobante de transferencia.",
+        "checkout_clarification": "¿El yogur lo quieres de 250 ml o de 1.100 ml?",
+        "requested_files": [],
+        "trigger_handoff": False,
+    })
+    assert "¿El yogur lo quieres de 250 ml o de 1.100 ml?" in turn.response
+    assert "$56.500" not in turn.response
+    assert not turn.handoff_requested and not pauses
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_explains_size_before_sending_payment(routed_bot):
+    route, pauses = routed_bot
+    turn = route("No entiendo a qué se refiere con presentación", {
+        "response": "El total a pagar es $28.500.",
+        "checkout_clarification": "Las almojábanas vienen en paquetes de 10 o de 20 unidades. Ya elegiste el de 10.",
+        "follow_up_message": "¿Pudiste hacer el pago?",
+        "trigger_handoff": False,
+    })
+    assert "Ya elegiste el de 10" in turn.response and "$28.500" not in turn.response
+    assert not turn.follow_up_message and not pauses
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_keeps_delivery_scheduling_with_ia_even_when_model_drafts_checkout(routed_bot):
+    route, pauses = routed_bot
+    turn = route("Me gustaría mañana para comerlo en mi descanso", {
+        "response": "¿A qué hora es tu descanso mañana? El pago se coordina después de validar la ruta.",
+        "checkout": {"items": [{"product": "Brownie Keto sin azucar 120gr", "packs": 1,
+                                "evidence": "El de 23 mil"}], "destination": "Cali ciudad"},
+        "trigger_handoff": False,
+    })
+    assert "¿A qué hora es tu descanso mañana?" in turn.response
+    assert not turn.handoff_requested and not pauses
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_withholds_unverified_payment_key_but_keeps_independent_handoff(routed_bot):
+    route, pauses = routed_bot
+    turn = route("¿Cuánto vale el envío refrigerado a Bogotá?", {
+        "response": "Puedes pagar a esta llave: @Bold123456. Envíame el comprobante.",
+        "trigger_handoff": True,
+        "handoff_reason": "Cotizar el valor exacto del envío nacional refrigerado",
+    })
+    assert "@Bold" not in turn.response
+    assert "Cotizar el valor exacto del envío nacional refrigerado" == turn.handoff_reason
+    assert len(pauses) == 1
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_link_checkout_preserves_surcharge_and_manual_link_request(routed_bot):
+    route, pauses = routed_bot
+    handoff_reason = "Solicitar al equipo un link de pago"
+    reply = "El total con link de pago es $32.800, incluido el recargo de $800 (2,5 %). Voy a pedir el enlace al equipo."
+    turn = route("¿Puedo pagar por link?", {"response": reply, "trigger_handoff": True, "handoff_reason": handoff_reason})
+    assert reply in turn.response
+    assert turn.handoff_reason == handoff_reason and len(pauses) == 1
+
+
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_delivery_question_does_not_start_checkout(routed_bot, monkeypatch):
+    route, pauses = routed_bot
+    monkeypatch.setattr(route.module, "_call_gemini", lambda *args: pytest.fail("A direct delivery question needs no quote"))
+    turn = route.module.process_message_logic("57300", "Que vale el domicilio à ciudad Melendez")
+    assert "tarifa general de Cali es $9.000" in turn.response
+    assert "confirmas el conjunto" in turn.response
+    assert not turn.handoff_requested and not pauses
 
 
 def test_new_catalog_request_uses_a_future_business_configured_asset(routed_bot, monkeypatch):
@@ -121,7 +336,7 @@ def test_text_generation_uses_runtime_http_options_for_each_brand(routed_bot, mo
     http_options = genai_types.HttpOptions(timeout=12_000)
     monkeypatch.setattr(module, "_call_gemini", lambda operation, call: call(http_options))
 
-    turn = module.process_message_logic("57300", "Hola")
+    turn = module.process_message_logic("57300", "Quiero saber cómo se conservan")
 
     assert turn.response == "Respuesta sintética"
     assert calls[0]["model"] == "gemini-flash-latest"

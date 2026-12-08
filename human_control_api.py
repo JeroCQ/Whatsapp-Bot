@@ -15,10 +15,10 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from human_control_store import ControlError
+from human_control_store import META_THREAD_CONTROL_ERROR, ControlError
 from human_support import uses_crm
 from observability import current_trace, message_trace
-from provider_errors import ProviderError
+from provider_errors import ProviderError, numeric_provider_code
 from webhook_utils import valid_whatsapp_sender
 
 logger = logging.getLogger(__name__)
@@ -59,6 +59,8 @@ class PaymentReviewCommand(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     actor: str = Field(min_length=1, max_length=200)
     decision: Literal["verified", "dismissed"]
+    amount_cop: int | None = Field(default=None, strict=True, gt=0, le=2_000_000_000)
+    checkout_revision: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def create_router(
@@ -300,7 +302,8 @@ def create_router(
         from payment_reviews import PaymentReviewError, mark_review
         try:
             with phone_lock(phone):
-                return mark_review(supabase, business_id, phone, source_message_id, body.decision, body.actor)
+                return mark_review(supabase, business_id, phone, source_message_id, body.decision, body.actor,
+                                   amount_cop=body.amount_cop, checkout_revision=body.checkout_revision)
         except PaymentReviewError as error:
             raise HTTPException(error.status_code, str(error)) from None
         except Exception:
@@ -419,6 +422,15 @@ def create_router(
                     detail = "" if provider_id else (
                         "provider_rejected" if status == "failed" else "provider_outcome_unknown"
                     )
+                    code = numeric_provider_code(error.code)
+                    if status == "failed" and error.provider == "meta" and code == "131070":
+                        detail = META_THREAD_CONTROL_ERROR
+                    if not provider_id:
+                        logger.warning(
+                            "crm_human_provider_result business=%s command=%s operation=%s status=%s http_status=%s code=%s subcode=%s",
+                            business_id, body.command_id[:12], error.operation, status, error.status,
+                            code or "-", numeric_provider_code(error.subcode) or "-",
+                        )
                 except Exception as error:
                     from crm_media_policy import MediaError
                     provider_id = str(current_trace().get("provider_message_id") or "")
@@ -437,6 +449,8 @@ def create_router(
                     detail,
                     phone=phone,
                 )
+                if result.get("status") == "failed" and detail == META_THREAD_CONTROL_ERROR:
+                    result = {**result, "error": detail}
             return mutation_response(result)
 
     return router

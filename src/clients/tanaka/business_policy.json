@@ -2,6 +2,11 @@
   "schema_version": 1,
   "timezone": "America/Bogota",
   "contact_hours": {"days": [0, 1, 2, 3, 4, 5], "start": "08:00", "end": "18:00"},
-  "operating_hours": {"days": [0, 1, 2, 3, 4, 5], "start": "09:00", "end": "18:00"},
-  "follow_up_min_spacing_seconds": 900
+  "operating_hours": {"days": [0, 1, 2, 3, 4, 5], "start": "09:30", "end": "17:30"},
+  "follow_up_min_spacing_seconds": 900,
+  "primary_catalog_id": "catalogo_tanaka",
+  "photo_portfolio_pdf_fallback": true,
+  "photo_portfolio_carousel": true,
+  "storefront": "Carrera 10 #47-31, barrio El Troncal, Cali, cerca de la Base Aérea",
+  "closed_reply_notice": "El equipo atiende de lunes a sábado, de 9:30 a. m. a 5:30 p. m. Puedo ir adelantando tu consulta por aquí."
 }
