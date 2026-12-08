@@ -2,16 +2,15 @@ import hashlib
 import logging
 import time
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any, Protocol
 from urllib.parse import urlencode
 
-from sqlalchemy import or_, select, text, true, update
+from sqlalchemy import or_, select, text, true
 from sqlalchemy.orm import Session, sessionmaker
 
 from crm_service.budget import BudgetExhausted, ReadBudget
-from crm_service.checkout_facts import contextual_checkout_facts
-from crm_service.classification import CLASSIFICATION_VERSION, EPOCH, classify, timestamp
+from crm_service.classification import EPOCH, classify, timestamp
 from crm_service.delivery import project_message, visible_message_clause
 from crm_service.local_targets import require_disposable_source
 from crm_service.models import (
@@ -25,107 +24,11 @@ from crm_service.models import (
     now,
 )
 from crm_service.routing import QUEUE_ROUTING_VERSION, project_queue
-from crm_service.notifications import NOTICE_MAX_AGE, notice_snapshot
-from crm_service.payment_reviews import DECISIONS, REVIEW_SOURCES, receipt_metadata_candidate
-from crm_service.order_tasks import ORDER_TASK_KIND, project_order_task
+from crm_service.notifications import notice_snapshot
 from crm_service.settings import Business, Settings
 from crm_service.source import SourceFailure
 
 logger = logging.getLogger(__name__)
-_NOTICE_HISTORY_LIMIT = 128
-
-
-def project_notification_events(source, previous, result, messages, transition, moment, *, emit):
-    """Snapshot each relevant event for the current observed human attention cycle."""
-    state = source.state
-    crm = state.get("human_support_provider") == "crm"
-    on_hold = (state.get("is_paused") is True and bool(result.get("in_human_inbox"))
-               and (not crm or state.get("crm_control_phase") in {"waiting", "pausing", "human"}))
-    previous_hold = previous.get("notification_on_hold", previous.get("in_human_inbox", False))
-    previous_source_id = previous.get("last_message_id") or 0
-    previous_handoff = previous.get("notification_handoff_id", previous_source_id)
-    previous_incoming = previous.get("notification_incoming_id", previous_source_id)
-    cutoff = moment - NOTICE_MAX_AGE
-    incoming = sorted((row for row in messages if row["role"] == "user"), key=lambda row: row["id"])
-    handoffs = [row for row in messages if row["role"] == "system"
-                and row["metadata"].get("source") == "crm_handoff"
-                and row["metadata"].get("business_id") == source.business_id]
-    marker = max(handoffs, key=lambda row: row["id"], default=None)
-    newest_handoff = marker["id"] if marker else 0
-    release_id = max((row["id"] for row in messages if row["id"] > previous_source_id and row["role"] == "system"
-                      and row["metadata"].get("source") == "crm_close"), default=0)
-    if release_id and release_id > newest_handoff:
-        on_hold = False
-    new_handoff = bool(on_hold and marker and newest_handoff > previous_handoff
-                       and cutoff <= timestamp(marker["created_at"]))
-    entering = on_hold and (not previous_hold or new_handoff)
-    queue_changed = source.business_id == "memos" and previous.get("attention_queue") != result.get("attention_queue")
-
-    result["notification_on_hold"] = on_hold
-    result["notification_handoff_id"] = max(previous_handoff, newest_handoff)
-    result["notification_incoming_id"] = max(previous_incoming, incoming[-1]["id"] if incoming else 0)
-    if previous.get("notification"):
-        result["notification"] = previous["notification"]
-    reviewed = {str(evidence.get("source_message_id")) for row in messages if row["role"] == "system"
-                and row["metadata"].get("source") in REVIEW_SOURCES
-                and isinstance(evidence := row["metadata"].get("payment_review"), dict)
-                and evidence.get("status") in DECISIONS}
-    open_revisions = {task["revision"] for task in result.get("order_tasks", []) if task["status"] == "pending"}
-    snapshots = {key: snapshot for key, snapshot in (previous.get("notification_events") or {}).items()
-                 if cutoff <= timestamp(snapshot.get("created_at")) and not queue_changed and (
-                     str(snapshot.get("message_id")) not in reviewed if snapshot.get("kind") == "payment_review"
-                     else snapshot.get("checkout_revision") in open_revisions if snapshot.get("kind") == ORDER_TASK_KIND
-                     else on_hold and not entering)}
-
-    pending = []
-    if emit and on_hold:
-        floor = previous_incoming
-        if entering:
-            # The inbound that caused the handoff is already represented by its
-            # handoff notice. Later turns in this batch retain their own events.
-            if new_handoff:
-                preview = [row for row in incoming if row["id"] < newest_handoff][-1:]
-                floor = max(floor, newest_handoff)
-            else:
-                preview = incoming[-1:]
-                if preview:
-                    floor = max(floor, preview[0]["id"])
-            pending.append(("handoff", preview))
-        pending.extend(("message", [row]) for row in incoming if row["id"] > floor
-                       and cutoff <= timestamp(row["created_at"]))
-
-    emitted: list[tuple[int, datetime]] = []
-    if emit:
-        payments = [row for row in incoming if row["id"] > previous_incoming
-                    and cutoff <= timestamp(row["created_at"]) and str(row["id"]) not in reviewed
-                    and receipt_metadata_candidate(row["metadata"], source.business_id, source.phone_number)]
-        payment_ids = {row["id"] for row in payments}
-        pending = [(kind, preview) for kind, preview in pending if kind != "message" or preview[0]["id"] not in payment_ids]
-        pending.extend(("payment_review", [row]) for row in payments)
-
-    for kind, preview in pending:
-        transition += 1
-        event_time = moment + timedelta(microseconds=len(emitted))
-        snapshot = {**notice_snapshot(source, preview, kind), "created_at": event_time.isoformat()}
-        snapshots[str(transition)] = snapshot
-        result["notification"] = snapshot
-        emitted.append((transition, event_time))
-    previous_revisions = {task["revision"] for task in previous.get("order_tasks", [])}
-    if emit:
-        for revision in sorted(open_revisions - previous_revisions):
-            transition += 1
-            event_time = moment + timedelta(microseconds=len(emitted))
-            snapshots[str(transition)] = {"kind": ORDER_TASK_KIND, "checkout_revision": revision,
-                                          "reason": "Orden por registrar", "preview": "El pedido está listo para que el equipo lo registre.",
-                                          "created_at": event_time.isoformat()}
-            result["notification"] = snapshots[str(transition)]
-            emitted.append((transition, event_time))
-    if len(snapshots) > _NOTICE_HISTORY_LIMIT:
-        # Keep the genuine handoff even when a busy conversation fills its map.
-        newest = sorted(snapshots, key=lambda key: (snapshots[key].get("kind") == "handoff", int(key)), reverse=True)
-        snapshots = {key: snapshots[key] for key in newest[:_NOTICE_HISTORY_LIMIT]}
-    result["notification_events"] = snapshots
-    return emitted
 
 
 class Reader(Protocol):
@@ -255,11 +158,6 @@ class Synchronizer:
                     if not live.value.get("phase"):
                         self.messages(session, business, adapter, budget)
                         live.value = {"phase": 1}
-                    refresh = self.cursor(session, business.id, "provisional_attention_refresh")
-                    if refresh.value.get("classification_version") != CLASSIFICATION_VERSION:
-                        self.queue_provisional_attention(session, business.id)
-                        refresh.value = {"classification_version": CLASSIFICATION_VERSION}
-                        refresh.updated_at = now()
                     pending = session.scalars(
                         select(SourceConversation)
                         .where(
@@ -379,29 +277,6 @@ class Synchronizer:
             session.flush()
         return row
 
-    def queue_provisional_attention(self, session: Session, business: str) -> None:
-        # Refresh old inbox entries that contradict an untouched AI control state.
-        # The live sync rereads the contact before classifying it again.
-        source = SourceConversation
-        conversation = CRMConversation
-        session.execute(
-            update(source)
-            .where(
-                source.business_id == business,
-                conversation.business_id == source.business_id,
-                conversation.phone_number == source.phone_number,
-                conversation.classification["classification_version"].as_integer() == 3,
-                conversation.bucket == "awaiting_human",
-                conversation.assigned_to.is_(None),
-                conversation.classification["priority_reason"].as_string() == "no_human_attention_required",
-                source.state["human_support_provider"].as_string() == "crm",
-                source.state["crm_control_phase"].as_string() == "ai",
-                source.state["is_paused"].as_boolean().is_(False),
-                source.state["crm_control_version"].as_string() == "0",
-            )
-            .values(dirty=True)
-        )
-
     def local_timeout(self, session: Session, budget: ReadBudget) -> None:
         milliseconds = max(1, int(budget.timeout_seconds() * 1000))
         session.execute(
@@ -505,12 +380,9 @@ class Synchronizer:
         row.message_metadata, row.event_key = metadata, key
         session.flush()
         project_message(session, row)
-        source = metadata.get("source")
-        if source in {"promotion_permission", "human"} or (
-            row.role == "model" and source == "follow_up" and metadata.get("follow_up_action") == "promotion_question"
-        ):
+        if row.message_metadata.get("source") in {"promotion_permission", "human"}:
             from crm_service.promotion_permissions import QUESTION, project_permission_message
-            if source == "promotion_permission" or row.content == QUESTION:
+            if row.message_metadata.get("source") == "promotion_permission" or row.content == QUESTION:
                 project_permission_message(session, row)
 
     def messages(self, session: Session, business: Business, adapter: Reader, budget: ReadBudget) -> None:
@@ -588,7 +460,6 @@ class Synchronizer:
         phones: list[str] | None = None,
     ) -> None:
         count = 0
-        version = CRMConversation.classification["classification_version"].as_integer()
         for source in session.scalars(
             select(SourceConversation)
             .outerjoin(
@@ -601,8 +472,7 @@ class Synchronizer:
                 SourceConversation.phone_number.in_(phones) if phones is not None else true(),
                 or_(
                     SourceConversation.dirty.is_(True),
-                    version.is_(None),
-                    version.not_in((3, CLASSIFICATION_VERSION)),
+                    CRMConversation.classification["classification_version"].as_integer().is_distinct_from(3),
                     (SourceConversation.business_id == "memos") & CRMConversation.classification["queue_routing_version"].as_integer().is_distinct_from(QUEUE_ROUTING_VERSION),
                 ),
             )
@@ -644,29 +514,36 @@ class Synchronizer:
                               with_for_update=True, populate_existing=True)
             result = classify(source.state, messages, source.handoff, now(), warnings,
                               previous=row.classification if row else None)
-            facts = contextual_checkout_facts(messages)
-            if facts:
-                result["checkout_customer_facts"] = facts
             if business.id in self.settings.customer_insights_businesses:
                 from crm_service.customer_analysis import queue_human_analysis
                 previous_id = (row.classification.get("live_analysis_message_id", 0) if row else 0) or 0
                 moment = now()
-                contact_details = {fact["message_id"] for name, fact in facts.items() if name != "Pago"}
                 latest_id = max((int(message["id"]) for message in messages
-                                 if message["created_at"] >= moment - timedelta(minutes=10) and message["id"] not in contact_details
+                                 if message["created_at"] >= moment - timedelta(minutes=10)
                                  and (message["role"] == "user" or (
                                      message["role"] == "asesor" and
                                      message["metadata"].get("delivery_status") in {"accepted", "sent", "delivered", "read"}
                                  ))), default=0)
-                if (row and baseline and latest_id > previous_id and result.get("in_human_inbox")
-                        and source.state.get("crm_control_phase") == "human"
-                        and source.state.get("crm_control_owner")
+                if (row and baseline and latest_id > previous_id and result["bucket"] == "human_active"
                         and source.state.get("is_paused") is True):
                     queue_human_analysis(session, business.id, source.phone_number, latest_id, moment)
                     previous_id = latest_id
                 result["live_analysis_message_id"] = previous_id
             prior_human = bool(row and row.bucket in {"awaiting_human", "human_active"} and row.classification.get("in_human_inbox") is not False)
             entering = result["bucket"] == "awaiting_human" and result.get("in_human_inbox", True) and not prior_human
+            incoming_id = max((int(m["id"]) for m in messages if m["role"] == "user"), default=0)
+            previous_incoming = row.classification.get("notification_incoming_id", row.classification.get("last_message_id")) if row else None
+            new_incoming = bool(
+                baseline and previous_incoming is not None and incoming_id > previous_incoming
+                and result.get("in_human_inbox") and source.state.get("is_paused") is True
+                and result.get("unanswered_customer_count", 0) > 0
+            )
+            # Establish the watermark without replaying a backlog on upgrade/backfill.
+            result["notification_incoming_id"] = incoming_id
+            if entering or new_incoming:
+                result["notification"] = notice_snapshot(source, messages, "handoff" if entering else "message")
+            elif row and row.classification.get("notification"):
+                result["notification"] = row.classification["notification"]
             if business.id == "memos":
                 routing = project_queue(source.state, row.classification if row else {}, entering)
                 queue = routing["attention_queue"]
@@ -685,39 +562,24 @@ class Synchronizer:
             source.warnings = result["data_quality_warnings"]
             source.dirty = False
             count += 1
-            previous = row.classification if row else {}
-            checkout_state = {**source.state, "customer_data": {
-                **{key: fact.get("value") for key, fact in facts.items()},
-                **(source.state.get("customer_data") or {}),
-            }}
-            checkout_state["customer_data"].setdefault("Teléfono", source.phone_number)
-            tasks, _ = project_order_task(checkout_state, messages, previous)
-            result["order_tasks"] = tasks
-            result["operational_order_pending"] = any(task["status"] == "pending" for task in tasks)
             if row is None:
                 row = CRMConversation(
                     business_id=business.id, phone_number=source.phone_number, transition=0, version=1
                 )
                 session.add(row)
-            notices = project_notification_events(
-                source, previous, result, messages, row.transition, now(),
-                emit=baseline and self.settings.notifications_enabled,
-            )
-            if notices:
-                row.transition = notices[-1][0]
+            if entering or new_incoming:
+                row.transition += 1
             row.bucket, row.classification, row.sort_key = result["bucket"], result, result["sort_key"]
             session.flush()
-            if notices:
+            if baseline and (entering or new_incoming) and self.settings.notifications_enabled:
                 link = "/chats?" + urlencode({"chat": f"{business.id}:{source.phone_number}", "bucket": "needs_reply"})
-                session.add_all(
+                session.add(
                     NotificationEvent(
                         business_id=business.id,
                         phone_number=source.phone_number,
-                        transition=transition,
-                        created_at=created_at,
+                        transition=row.transition,
                         link=link,
                     )
-                    for transition, created_at in notices
                 )
             budget.check()
 
