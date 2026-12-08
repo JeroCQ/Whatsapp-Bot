@@ -28,11 +28,11 @@ def keys(phone, token="", stage="", attempt=0):
     identifier = hashlib.sha256(f"{token}|{stage}|{attempt}".encode()).hexdigest()
     return [prefix + ":active", prefix + ":activity", prefix + ":last-send", prefix + ":attempt:" + identifier,
             f"whatsapp-follow-up-token:{phone}", prefix + ":incoming:" + hashlib.sha256(token.encode()).hexdigest(),
-            f"whatsapp-follow-up-token:{phone}:{stage}:{attempt}"]
+            f"whatsapp-follow-up-token:{phone}:{stage}:{attempt}", prefix + ":resume"]
 
 
 _SCRIPT = r"""
-local op, token, now, lease, spacing, max_tries, ttl, outcome, provider = unpack(ARGV)
+local op, token, now, lease, spacing, max_tries, ttl, outcome, provider, plan = unpack(ARGV)
 now, spacing, max_tries, ttl = tonumber(now), tonumber(spacing), tonumber(max_tries), tonumber(ttl)
 local function reply(status, retry_at, count)
   return cjson.encode({status=status, retry_at=retry_at or 0, retry_count=count or 0, reservation_id=lease})
@@ -45,12 +45,13 @@ if op == 'activity' then
   redis.call('HSET', KEYS[2], 'at', now, 'event', token)
   redis.call('EXPIRE', KEYS[2], ttl)
   redis.call('SET', KEYS[1], '!cancelled', 'EX', ttl)
-  redis.call('DEL', KEYS[5])
+  redis.call('DEL', KEYS[5], KEYS[8])
   return reply('invalidated')
 end
-if op == 'invalidate' then
+if op == 'invalidate' or op == 'suspend' then
   redis.call('SET', KEYS[1], '!cancelled', 'EX', ttl)
   redis.call('DEL', KEYS[5])
+  if op == 'invalidate' then redis.call('DEL', KEYS[8]) end
   return reply('invalidated')
 end
 if op == 'register' then
@@ -59,9 +60,30 @@ if op == 'register' then
   if latest > now or (latest == now and provider ~= '' and latest_event ~= provider) then return reply('stale') end
   redis.call('SET', KEYS[1], token, 'EX', ttl)
   redis.call('DEL', KEYS[5])
+  if plan ~= '' then
+    redis.call('SET', KEYS[8], cjson.encode({token=token, plan=cjson.decode(plan)}), 'EX', 14400)
+  else
+    redis.call('DEL', KEYS[8])
+  end
   return reply('registered')
 end
 local active = redis.call('GET', KEYS[1])
+if op == 'restore' then
+  -- A newer inbound or replacement destroys the snapshot. Check the exact
+  -- snapshot and untouched attempt atomically before rearming its old token.
+  if redis.call('GET', KEYS[8]) ~= plan or (active ~= '!cancelled' and active ~= token) then
+    return reply('stale')
+  end
+  local version = tonumber(outcome)
+  local restored = tonumber(redis.call('HGET', KEYS[4], 'restored_version') or '-1')
+  if redis.call('HEXISTS', KEYS[4], 'state') == 1 or restored >= version then
+    return reply('duplicate')
+  end
+  redis.call('HSET', KEYS[4], 'restored_version', version)
+  redis.call('EXPIRE', KEYS[4], ttl)
+  redis.call('SET', KEYS[1], token, 'EX', ttl)
+  return reply('restored')
+end
 -- Adopt a legacy sequence only once, in this isolated deployment. A tombstone
 -- prevents old RQ jobs from resurrecting an invalidated legacy token.
 if not active and redis.call('GET', KEYS[5]) == token then
@@ -76,7 +98,7 @@ if redis.call('HGET', KEYS[2], 'legacy_token') == token and redis.call('EXISTS',
 end
 if op == 'consume' then
   redis.call('SET', KEYS[1], '!cancelled', 'EX', ttl)
-  redis.call('DEL', KEYS[5])
+  redis.call('DEL', KEYS[5], KEYS[8])
   return reply('claimed')
 end
 if op == 'claim' then
@@ -144,9 +166,10 @@ return reply('invalid_operation')
 
 
 def execute(connection, operation, phone, token="", stage="", attempt=0, *, reservation_id="", now=None,
-            min_spacing_seconds=900, max_retries=3, ttl_seconds=STATE_TTL, outcome="", provider_message_id=""):
+            min_spacing_seconds=900, max_retries=3, ttl_seconds=STATE_TTL, outcome="", provider_message_id="",
+            plan=""):
     lease = reservation_id or uuid.uuid4().hex
-    raw = connection.eval(_SCRIPT, 7, *keys(phone, token, stage, attempt), operation, token, str(epoch(now)),
+    raw = connection.eval(_SCRIPT, 8, *keys(phone, token, stage, attempt), operation, token, str(epoch(now)),
                           lease, str(max(1, int(min_spacing_seconds))), str(max(1, int(max_retries))),
-                          str(max(3600, int(ttl_seconds))), outcome, provider_message_id or "")
+                          str(max(3600, int(ttl_seconds))), outcome, provider_message_id or "", plan)
     return json.loads(raw)
