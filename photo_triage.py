@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+import unicodedata
 from datetime import datetime, timezone
 from threading import BoundedSemaphore
 from typing import Literal
@@ -52,6 +53,29 @@ def configured_product_names(instructions: str) -> list[str]:
               if line.startswith("|")]
     return list(dict.fromkeys(row[1].strip() for row in fields if len(row) >= 3
                               and re.match(r"\s*\$\s*\d", row[2]) and 3 <= len(row[1].strip()) <= 120))[:65]
+
+
+_IDENTIFICATION_QUESTION = re.compile(
+    r"(?:hola[, ]+)?(?:que (?:producto )?es (?:este|esta|esto)|"
+    r"como se llama(?: (?:este|esta|esto))?|cual es(?: (?:este|esta|esto))?)"
+)
+
+
+def classified_photo_reply(photo, caption, instructions):
+    """Resolve visual identification without using a second model or quoting a price."""
+    text = unicodedata.normalize("NFKD", caption or "").encode("ascii", "ignore").decode().lower().strip(" ¿?¡!.,")
+    # The existing conversation flow handles substantive captions, including
+    # price questions, order changes and any request that mixes intents.
+    if (caption or "").strip() and not _IDENTIFICATION_QUESTION.fullmatch(text):
+        return None
+    kind = photo.get("kind")
+    if kind == "known_product":
+        name = photo.get("product_name")
+        if name in configured_product_names(instructions):
+            return f"En la foto parece estar {name}. ¿Qué te gustaría saber de esa presentación?"
+    if kind in {"other", "unavailable"}:
+        return "¿Me cuentas qué te gustaría que revisara en la foto?"
+    return None
 
 
 def request_photo_triage(client, data, mime, caption, names, *, operation="photo_triage"):

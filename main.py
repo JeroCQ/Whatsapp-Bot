@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -154,6 +155,7 @@ app.mount("/public", StaticFiles(directory="public"), name="public")
 DEPLOYMENT_COMMIT_SHA = os.getenv("RAILWAY_GIT_COMMIT_SHA") or os.getenv("GIT_COMMIT_SHA") or "unknown"
 print(f"[BOOT] WhatsApp bot code loaded. Commit: {DEPLOYMENT_COMMIT_SHA}. Scalable queue build: 2026-07-24.2")
 OUTAGE_RECOVERY_STATUS = {"status": "disabled"}
+TECHNICAL_REPLY_RECOVERY_STATUS = {"status": "disabled"}
 _BACKGROUND_TASKS = set()
 
 WHATSAPP_MEDIA_TYPES = {"audio", "document", "image", "sticker", "video"}
@@ -177,6 +179,7 @@ async def health_check():
         "queue_enabled": queue_enabled(),
         "queue": get_queue_stats(),
         "gemini_outage_recovery": OUTAGE_RECOVERY_STATUS,
+        "technical_reply_recovery": TECHNICAL_REPLY_RECOVERY_STATUS,
         "scalable_queue_build": "2026-07-24.2",
     }
 
@@ -202,6 +205,35 @@ async def log_deployment_version():
         _BACKGROUND_TASKS.add(task)
         task.add_done_callback(_BACKGROUND_TASKS.discard)
         print("[STARTUP] Recuperación de handoffs Gemini programada en este servicio")
+    selection = os.getenv("CRM_TECHNICAL_REPLY_RECOVERY_IDS", "")
+    if selection.strip():
+        from technical_reply_recovery import REASONS, parse_ids
+
+        try:
+            ids = parse_ids(selection)
+        except ValueError:
+            TECHNICAL_REPLY_RECOVERY_STATUS.update(status="invalid_selection")
+            return
+        if not uses_crm(config) or config.BUSINESS_ID not in REASONS:
+            TECHNICAL_REPLY_RECOVERY_STATUS.update(status="unsupported_deployment")
+            return
+        TECHNICAL_REPLY_RECOVERY_STATUS.update(status="scheduled", selected=len(ids))
+        task = asyncio.create_task(_run_technical_reply_recovery(ids))
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+
+async def _run_technical_reply_recovery(ids):
+    from technical_reply_recovery import run_selected
+
+    TECHNICAL_REPLY_RECOVERY_STATUS.update(status="running")
+    try:
+        outcomes = await asyncio.to_thread(run_selected, sys.modules[__name__], ids)
+    except Exception as exc:
+        TECHNICAL_REPLY_RECOVERY_STATUS.update(status="failed")
+        print(f"[TECHNICAL REPLY RECOVERY] batch_error={type(exc).__name__}", flush=True)
+        return
+    TECHNICAL_REPLY_RECOVERY_STATUS.update(status="completed", outcomes=outcomes)
 
 
 async def _run_outage_recovery(since: str):
