@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from chatty_context import processing_scope, resolve_context
+from commercial_intents import is_terminal_customer_message
+from conversation_quality import requests_human_support
 from follow_up_policy import parse_timestamp
 from follow_up_store import keys
 from gemini_errors import gemini_handoff_reason
@@ -19,7 +21,7 @@ from webhook_utils import is_restart_command, valid_whatsapp_sender
 SOURCE = "technical_reply_recovery"
 BOGOTA = ZoneInfo("America/Bogota")
 START = datetime(2026, 12, 8, tzinfo=BOGOTA)
-END = START + timedelta(hours=12)
+END = START + timedelta(hours=13, minutes=4)
 INTERNAL_FAILURE = "Fallo interno del bot al procesar la respuesta. Requiere revisión técnica"
 PROVIDER_FAILURES = {
     gemini_handoff_reason("invalid_structured_response"),
@@ -89,7 +91,8 @@ def _watermark(phone):
 
 
 def _stop_text(row):
-    if is_restart_command(row["content"]):
+    if (is_restart_command(row["content"]) or is_terminal_customer_message(row["content"])
+            or requests_human_support(row["content"])):
         return True
     answer = choice_from_message({"type": "text", "text": {"body": row["content"]}})
     if answer and answer[0] in {"revoked", "denied"}:
