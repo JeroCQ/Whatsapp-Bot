@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
@@ -68,7 +69,11 @@ from queue_client import (
     claim_internal_alert,
     follow_ups_enabled,
 )
-from commercial_intents import FollowUpPlan, ad_topic, follow_up_plan, follow_up_suppression_reason, follow_up_preference_patch, human_control_active, customer_closes_without_pending_request, is_terminal_customer_message, normalize_follow_up_message
+from commercial_intents import (
+    TANAKA_COMMERCIAL_WINDOW_MINUTES, FollowUpPlan, ad_topic, customer_closes_without_pending_request,
+    follow_up_delivery_text, follow_up_plan, follow_up_preference_patch, follow_up_suppression_reason,
+    human_control_active, is_terminal_customer_message,
+)
 from follow_up_policy import parse_timestamp, load_business_policy, resolve_follow_up_schedule, customer_agreed_not_before, next_eligible_contact_at, message_announces_opening
 from observability import operational_event, message_trace, current_trace, record_provider_message_id, update_trace
 from webhook_utils import (
@@ -95,7 +100,7 @@ def get_control_store():
 def get_source_reader():
     import database
     return SupabaseSourceReader(database.supabase, config.BUSINESS_ID, human_provider(config))
-from file_catalog import advisor_file_command, advisor_file_notes, without_unsent_file_claims
+from file_catalog import active_photo_portfolio, advisor_file_command, advisor_file_notes, without_unsent_file_claims
 from dashboard_api import admin_auth, router as dashboard_router, validate_deployment_client
 
 app = FastAPI()
@@ -130,6 +135,15 @@ class BulkCatalogRecoveryRequest(BaseModel):
 
 class FileDeliveryError(RuntimeError):
     """Safe technical context for an operational file-delivery handoff."""
+
+
+@dataclass(frozen=True)
+class CatalogDeliveryFailure:
+    detail: str
+    attachment_rejected: bool
+
+    def __str__(self) -> str:
+        return self.detail
 
 
 app.mount("/public", StaticFiles(directory="public"), name="public")
@@ -252,15 +266,20 @@ def send_whatsapp_message(to_number: str, text: str):
         "type": "text",
         "text": {"preview_url": False, "body": text},
     }
-    if getattr(config, "CRM_PROMOTION_CONSENT_ENABLED", False) and current_trace().get("source") == "human":
+    trace = current_trace()
+    if getattr(config, "CRM_PROMOTION_CONSENT_ENABLED", False):
         from promotion_permission import QUESTION, buttons
-        if text == QUESTION and current_trace().get("crm_reserved_attempt"):
+        advisor_question = trace.get("source") == "human" and trace.get("crm_reserved_attempt")
+        final_question = trace.get("source") == "follow_up" and trace.get("follow_up_action") == "promotion_question"
+        if text == QUESTION and (advisor_question or final_question):
             payload.pop("text")
             payload.update(type="interactive", interactive=buttons())
     try:
         with automatic_send_gate(config, get_control_store, to_number, payload):
             if uses_crm(config):
                 payload["biz_opaque_callback_data"] = current_trace()["crm_reserved_attempt"]
+            if trace.get("commercial_close_expires_at"):
+                _check_customer_window()
             response = post(url, headers=headers, json=payload)
             if not 200 <= response.status_code < 300:
                 raise provider_error("meta", "send_text", response, (config.WA_TOKEN,))
@@ -271,13 +290,18 @@ def send_whatsapp_message(to_number: str, text: str):
 
 
 def _check_customer_window():
-    expiry = current_trace().get("meta_window_expires_at")
+    trace = current_trace()
+    expiry = trace.get("meta_window_expires_at")
     if expiry is not None and not meta_window_is_open(expiry):
         raise ProviderError("meta", "window_validation", 400, message="original_customer_window_expired")
-    if current_trace().get("source") == "follow_up":
+    if trace.get("source") == "follow_up":
         now = datetime.now(timezone.utc)
+        close_deadline = trace.get("commercial_close_expires_at")
+        if close_deadline and not meta_window_is_open(close_deadline, now):
+            raise ProviderError("meta", "window_validation", 400, message="commercial_close_window_expired",
+                                confirmed_not_sent=True)
         eligible = next_eligible_contact_at(now, business_id=config.BUSINESS_ID,
-            requires_operation=bool(current_trace().get("requires_operation")))
+            requires_operation=bool(trace.get("requires_operation")))
         if eligible > now:
             raise ProviderError("meta", "contact_calendar_validation", 400, message="contact_calendar_closed")
 
@@ -286,7 +310,7 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
                              stage: str = "LEGACY", attempt: int = 1,
                              scheduled_at: str = "", meta_window_expires_at: str = "", *,
                              business_id=None, phone_number_id=None, reference_at=None, source_event_id="", preflight_retry=0,
-                             crm_control_version=None):
+                             crm_control_version=None, contextual_close=False, payment_quote_id=None):
     """Legacy positional jobs remain loadable; every send uses the current guard."""
     if (business_id is not None and business_id != config.BUSINESS_ID) or (phone_number_id is not None and str(phone_number_id) != str(config.WA_PHONE_NUMBER_ID)):
         return {"status": "wrong_deployment"}
@@ -294,6 +318,12 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
         operational_event("FOLLOW_UP_SKIPPED", phone=phone_number, stage=stage,
                           reason="disabled_by_configuration", attempt=attempt, result="not_sent")
         return {"status": "disabled_by_configuration"}
+    if not contextual_close and message and message.strip():
+        message = follow_up_delivery_text(message, business_id=config.BUSINESS_ID, stage=stage, attempt=attempt)
+        if not message:
+            operational_event("FOLLOW_UP_SKIPPED", phone=phone_number, stage=stage,
+                              reason="tanaka_attempt_limit", attempt=attempt, result="not_sent")
+            return {"status": "tanaka_attempt_limit"}
     if not human_handoffs_enabled(config) and message and message.strip():
         # Jobs created before a mode change still carry their original text.
         # Apply the current customer-text policy before reserving or sending;
@@ -326,18 +356,34 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
         expiry = parse_timestamp(meta_window_expires_at)
         reference = parse_timestamp(reference_at) or (expiry - timedelta(hours=24) if expiry else None)
         reference_verified = bool(reference_at)
+        close_deadline = None
+        from commercial_intents import COMMERCIAL_FOLLOW_UP_STAGES
+        commercial_follow_up = stage in COMMERCIAL_FOLLOW_UP_STAGES
+        if contextual_close and (config.BUSINESS_ID != "tanaka" or not uses_crm(config)):
+            return event("commercial_close_missing_verified_context")
+        if contextual_close or commercial_follow_up:
+            if not reference_verified or not reference:
+                return event("commercial_close_missing_verified_context")
+            close_deadline = reference + timedelta(minutes=TANAKA_COMMERCIAL_WINDOW_MINUTES)
+            if now >= close_deadline:
+                return event("commercial_close_window_expired")
+            update_trace(commercial_close_expires_at=close_deadline.isoformat())
         requires_operation = stage == "DEFERRED_DELIVERY" or message_announces_opening(message)
         if not expiry or not meta_window_is_open(meta_window_expires_at, now):
             return event("meta_24h_window_closed_no_approved_template" if expiry else "legacy_missing_original_window")
-        if not message or not message.strip():
+        if not contextual_close and (not message or not message.strip()):
             return event("explicit_empty_follow_up")
         policy = load_business_policy(config.BUSINESS_ID)
 
         def requeue(target, reason, *, preflight_failure=False):
+            if contextual_close:
+                return event(reason)
             if preflight_failure and preflight_retry >= 2:
                 return event("preflight_recovery_exhausted")
             target = next_eligible_contact_at(target, business_id=config.BUSINESS_ID,
                                               requires_operation=requires_operation)
+            if close_deadline and target >= close_deadline:
+                return event("commercial_close_window_expired")
             if target >= expiry:
                 return event("reschedule_outside_original_meta_window")
             delay = max(1, int((target - datetime.now(timezone.utc)).total_seconds()) + 1)
@@ -345,6 +391,7 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
                        target.isoformat(), meta_window_expires_at, business_id=config.BUSINESS_ID,
                        phone_number_id=config.WA_PHONE_NUMBER_ID, reference_at=reference.isoformat() if reference_verified else None,
                        source_event_id=source_event_id, preflight_retry=preflight_retry + int(preflight_failure),
+                       payment_quote_id=payment_quote_id,
                        **({"crm_control_version": crm_control_version} if uses_crm(config) else {}),
                        job_id=f"follow-up-resume-{config.BUSINESS_ID}-{token}-{attempt}-{int(target.timestamp())}")
             return event(reason, "queued", "FOLLOW_UP_REPROGRAMMED")
@@ -366,6 +413,23 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
             if not_before and not_before > now:
                 return requeue(not_before, "agreed_customer_date")
             logs = get_message_logs(phone_number, limit=50)
+            if stage == "PAYMENT_PENDING":
+                checkout = (state.get("customer_data") or {}).get("_chatty_checkout") or {}
+                if not payment_quote_id or checkout.get("revision") != payment_quote_id or not any(
+                    row.get("role") == "model"
+                    and (metadata := row.get("metadata") or {}).get("source_event_id") == source_event_id
+                    and metadata.get("provider_message_id")
+                    and (metadata.get("payment_readiness") or {}).get("quote_id") == payment_quote_id
+                    for row in logs
+                ):
+                    return event("verified_payment_instructions_not_delivered")
+            if any(
+                (row.get("metadata") or {}).get("payment_review_required") is True
+                and (receipt_at := parse_timestamp(row.get("created_at"))) is not None
+                and reference is not None and receipt_at >= reference
+                for row in logs
+            ):
+                return event("receipt_requires_human_review")
             latest_user = next((row for row in reversed(logs) if row.get("role") == "user"), None)
             if not reference_at:
                 # Old producers could anchor expiry to dequeue time. An expiry
@@ -392,8 +456,29 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
                 if (received and received > reference) or (source_event_id and metadata.get("source_event_id") and metadata["source_event_id"] != source_event_id):
                     return event("customer_replied_after_sequence")
                 reason = follow_up_suppression_reason(latest_user.get("content", ""), state=state)
-                if reason:
+                if reason and not (
+                    contextual_close and stage == "PURCHASE_CONFIRMED"
+                    and reason == "terminal_customer_signal"
+                    and str(latest_user.get("content") or "").strip(" .!¡¿?").casefold() in {
+                        "ya pagué", "pagué", "pago realizado", "hice la transferencia",
+                        "adjunto el comprobante", "pedido confirmado", "compra confirmada",
+                    }
+                ):
                     return event(reason)
+            if contextual_close:
+                if not latest_user:
+                    return event("commercial_close_missing_customer_message")
+                from follow_up_close import choose_tanaka_close
+                try:
+                    decision = choose_tanaka_close(phone_number, state, logs, reference=reference, now=now)
+                except Exception as error:
+                    operational_event("FOLLOW_UP_SKIPPED", phone=phone_number, stage=stage,
+                                      reason="commercial_close_context_unavailable", result=type(error).__name__)
+                    return {"status": "commercial_close_context_unavailable"}
+                if not decision:
+                    return event("commercial_close_no_relevant_action")
+                action, message = decision
+                update_trace(follow_up_action=action)
             reservation = reserve_follow_up_attempt(phone_number, token, stage, attempt,
                                                     min_spacing_seconds=policy.min_spacing_seconds)
             if reservation["status"] == "deferred":
@@ -425,19 +510,24 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
             if started["status"] != "sending":
                 return event("attempt_" + started["status"])
             try:
-                send_whatsapp_message(phone_number, normalize_follow_up_message(message))
+                send_whatsapp_message(phone_number, message)
             except Exception as exc:
                 confirmed = isinstance(exc, ProviderError) and (exc.confirmed_not_sent or (exc.status is not None and 400 <= exc.status < 500))
                 outcome = "confirmed_failure" if confirmed else "unknown"
                 result = finish_follow_up_attempt(phone_number, token, stage, attempt, lease, outcome=outcome)
-                if confirmed and result["status"] == "retry":
+                if confirmed and result["status"] == "retry" and not contextual_close:
                     reason = "confirmed_pre_send_failure_retry" if isinstance(exc, ProviderError) and exc.confirmed_not_sent else "confirmed_provider_rejection_retry"
                     return requeue(datetime.fromtimestamp(result["retry_at"], timezone.utc), reason)
                 reason = "pre_send_failure_exhausted" if isinstance(exc, ProviderError) and exc.confirmed_not_sent else ("provider_rejected_exhausted" if confirmed else "provider_result_ambiguous_manual_review")
                 return event(reason)
             result = finish_follow_up_attempt(phone_number, token, stage, attempt, lease, outcome="accepted",
                                               provider_message_id=current_trace().get("provider_message_id", ""))
-            save_message_log(phone_number, "model", normalize_follow_up_message(message))
+            if contextual_close:
+                save_message_log(phone_number, "model", message, metadata={
+                    "delivery_status": "accepted", "channel_id": str(config.WA_PHONE_NUMBER_ID),
+                })
+            else:
+                save_message_log(phone_number, "model", message)
             return event("customer_silent", result["status"], "FOLLOW_UP_SENT")
 
 
@@ -461,7 +551,7 @@ def schedule_follow_up(phone_number: str, message: str, delay_minutes: int):
 
 
 def schedule_follow_up_sequence(phone_number: str, plan, *, customer_message_received_at=None, agreed_not_before=None):
-    """Replace the prior sequence and enqueue at most three durable attempts."""
+    """Replace the prior sequence and enqueue dated attempts in the original window."""
     if plan is None:
         return
     if not follow_ups_enabled():
@@ -487,7 +577,13 @@ def schedule_follow_up_sequence(phone_number: str, plan, *, customer_message_rec
                               reason="missing_original_inbound_timestamp", result="not_scheduled")
             return
         expiry = window_start + timedelta(hours=24)
-        eligible = resolve_follow_up_schedule(plan, window_start, expiry, business_id=config.BUSINESS_ID,
+        close_attempt = getattr(plan, "contextual_close_attempt", 0)
+        from commercial_intents import COMMERCIAL_FOLLOW_UP_STAGES
+        scheduling_deadline = (
+            min(expiry, window_start + timedelta(minutes=TANAKA_COMMERCIAL_WINDOW_MINUTES))
+            if plan.stage in COMMERCIAL_FOLLOW_UP_STAGES else expiry
+        )
+        eligible = resolve_follow_up_schedule(plan, window_start, scheduling_deadline, business_id=config.BUSINESS_ID,
                                               agreed_not_before=agreed_not_before, now=now)
         if not eligible:
             operational_event("FOLLOW_UP_SKIPPED", phone=phone_number, stage=plan.stage,
@@ -497,12 +593,15 @@ def schedule_follow_up_sequence(phone_number: str, plan, *, customer_message_rec
                                    reference_at=window_start, event_id=current_trace().get("source_event_id", ""))
         for item in eligible:
             attempt, scheduled = item.attempt, item.send_at
-            seconds = max(1, int((scheduled - now).total_seconds()))
+            contextual_close = attempt == close_attempt
+            seconds = max(1, int((scheduled - now).total_seconds()) + int(contextual_close))
             enqueue_in(
                 seconds, send_scheduled_follow_up, phone_number, token,
                 plan.messages[attempt - 1], plan.stage, attempt, scheduled.isoformat(),
                 expiry.isoformat(), business_id=config.BUSINESS_ID, phone_number_id=config.WA_PHONE_NUMBER_ID,
                 reference_at=window_start.isoformat(), source_event_id=current_trace().get("source_event_id", ""),
+                **({"contextual_close": True} if contextual_close else {}),
+                **({"payment_quote_id": plan.payment_quote_id} if getattr(plan, "payment_quote_id", None) else {}),
                 **control_kwargs,
                 job_id=f"follow-up-{config.BUSINESS_ID}-{phone_number}-{plan.stage}-{attempt}-{token}",
             )
@@ -558,22 +657,30 @@ def catalog_link_for_whatsapp(file_id: str, link: str) -> str:
     try:
         response = requests.head(link, timeout=MEDIA_TIMEOUT, allow_redirects=True)
         response.raise_for_status()
-        version = response.headers.get("etag") or response.headers.get("last-modified") or response.headers.get("content-length")
+        return versioned_catalog_link(link, response.headers)
     except requests.exceptions.RequestException as exc:
         print(f"[FILE CATALOG] Could not version catalog link for WhatsApp cache busting: {exc}")
-        version = str(int(time.time()))
+        return versioned_catalog_link(link, {})
+
+
+def versioned_catalog_link(link, headers):
+    version = headers.get("etag") or headers.get("last-modified") or headers.get("content-length")
     parts = urlsplit(link)
     query = dict(parse_qsl(parts.query, keep_blank_values=True))
     query["v"] = str(version or int(time.time()))
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
-def current_catalog_for_whatsapp(catalog_id: str = "catalogo_pdf") -> tuple[str, str, str, str] | None:
+def current_catalog_for_whatsapp(catalog_id: str = "catalogo_pdf", *, carousel_image=False) -> tuple[str, str, str, str] | None:
     """Find this deployment's active PDF/image catalog from public Storage metadata."""
-    for extension, expected_content_type, media_type in CATALOG_FORMATS:
+    formats = CATALOG_FORMATS
+    if carousel_image:
+        formats = sorted((entry for entry in formats if entry[2] == "image"), key=lambda entry: entry[0] != "png")
+    for extension, expected_content_type, media_type in formats:
         link = config.catalog_public_url(extension=extension, catalog_id=catalog_id)
         try:
-            response = requests.head(link, timeout=MEDIA_TIMEOUT, allow_redirects=True)
+            response = requests.head(link, timeout=(2, 3) if carousel_image else MEDIA_TIMEOUT,
+                                     allow_redirects=not carousel_image)
         except requests.exceptions.RequestException:
             continue
         if not 200 <= response.status_code < 300:
@@ -582,6 +689,8 @@ def current_catalog_for_whatsapp(catalog_id: str = "catalogo_pdf") -> tuple[str,
         if content_type != expected_content_type:
             print("[FILE CATALOG] Stored catalog has an unexpected content type")
             return None
+        if carousel_image:
+            link = versioned_catalog_link(link, response.headers)
         return link, content_type, media_type, extension
     return None
 
@@ -619,12 +728,13 @@ def upload_public_url_to_meta_media(file_url: str, filename: str, fallback_mime_
     except requests.exceptions.RequestException as exc:
         response = getattr(exc, "response", None)
         detail = response.text if response is not None else str(exc)
-        print(f"[FILE CATALOG] Error uploading fresh catalog bytes to Meta: {detail}")
+        print(f"[FILE CATALOG] Error uploading fresh catalog bytes to Meta: {sanitize_text(detail, (config.WA_TOKEN,))}")
         return None
 
 
 def send_presaved_file(to_number: str, file_id: str, *, raise_on_failure: bool = False):
     """Send one allow-listed file selected by Gemini from the configured catalog."""
+    update_trace(provider_message_id="")
     item = FILE_CATALOG.get(file_id)
     if not item:
         print(f"[FILE CATALOG] Ignoring unknown file id requested by AI: {file_id}")
@@ -665,7 +775,10 @@ def send_presaved_file(to_number: str, file_id: str, *, raise_on_failure: bool =
             media_reference = {"id": media_id}
     caption = item.default_caption
     if file_id.startswith("catalogo_") and media_type == "image" and display_filename:
-        caption = os.path.splitext(display_filename)[0]
+        policy = load_business_policy(config.BUSINESS_ID)
+        caption = None if policy.photo_portfolio_carousel and file_id in active_photo_portfolio(
+            FILE_CATALOG, policy.primary_catalog_id,
+        ) else os.path.splitext(display_filename)[0]
     if caption and media_type in {"document", "image", "video"}:
         media_reference["caption"] = caption
     if display_filename and media_type == "document":
@@ -691,10 +804,10 @@ def send_presaved_file(to_number: str, file_id: str, *, raise_on_failure: bool =
         print(f"[FILE CATALOG] Sent file id={file_id} to={to_number}")
         return True
     except requests.exceptions.RequestException as exc:
-        raise ProviderError("meta", "send_catalog", getattr(getattr(exc, "response", None), "status_code", None), message="transport error") from exc
+        raise provider_transport_error("meta", "send_catalog", exc) from exc
 
 
-def deliver_presaved_file(to_number: str, file_id: str) -> tuple[bool, str | None]:
+def deliver_presaved_file(to_number: str, file_id: str) -> tuple[bool, CatalogDeliveryFailure | None]:
     """Deliver one file and retain safe technical context instead of abandoning the turn."""
     try:
         delivered = send_presaved_file(to_number, file_id, raise_on_failure=True)
@@ -707,7 +820,93 @@ def deliver_presaved_file(to_number: str, file_id: str) -> tuple[bool, str | Non
             f"error_type={type(exc).__name__} detail={technical}"
         )
         traceback.print_exc()
-        return False, f"{file_id}: {type(exc).__name__}: {technical}"
+        return False, catalog_delivery_failure(file_id, exc)
+
+
+def catalog_delivery_failure(label, error):
+    rejected = isinstance(error, FileDeliveryError) or (
+        isinstance(error, ProviderError) and error.operation == "send_catalog" and (
+            error.confirmed_not_sent or (error.status is not None and 400 <= error.status < 500)
+        )
+    )
+    detail = sanitize_text(error, (config.WA_TOKEN, config.SUPABASE_KEY))
+    return CatalogDeliveryFailure(f"{label}: {type(error).__name__}: {detail}", rejected)
+
+
+_PHOTO_PORTFOLIO_TEXT = "Te comparto el portafolio en fotos 💗"
+
+
+def deliver_photo_carousel(phone, file_ids):
+    """Send the selected public catalog pages as one in-window WhatsApp message."""
+    update_trace(provider_message_id="")
+    try:
+        if not 2 <= len(file_ids) <= 10:
+            raise FileDeliveryError("portfolio_carousel_card_count_invalid")
+        cards = []
+        for index, file_id in enumerate(file_ids):
+            asset = current_catalog_for_whatsapp(file_id, carousel_image=True)
+            if asset is None or urlsplit(asset[0]).scheme != "https":
+                raise FileDeliveryError(f"portfolio_image_not_available catalog_id={file_id}")
+            link = asset[0]
+            cards.append({
+                "card_index": index, "type": "cta_url",
+                "header": {"type": "image", "image": {"link": link}},
+                "action": {"name": "cta_url", "parameters": {"display_text": "Ver ficha", "url": link}},
+            })
+        if not meta_window_is_open(current_trace().get("meta_window_expires_at")):
+            raise ProviderError("meta", "window_validation", 400, message="portfolio_customer_window_closed")
+        payload = {
+            "messaging_product": "whatsapp", "recipient_type": "individual", **whatsapp_recipient_fields(phone),
+            "type": "interactive", "interactive": {
+                "type": "carousel", "body": {"text": _PHOTO_PORTFOLIO_TEXT}, "action": {"cards": cards},
+            },
+        }
+        url = f"https://graph.facebook.com/v23.0/{config.WA_PHONE_NUMBER_ID}/messages"
+        headers = {"Authorization": f"Bearer {config.WA_TOKEN}", "Content-Type": "application/json"}
+        with automatic_send_gate(config, get_control_store, phone, payload):
+            if uses_crm(config):
+                payload["biz_opaque_callback_data"] = current_trace()["crm_reserved_attempt"]
+            response = post(url, headers=headers, json=payload)
+            if not 200 <= response.status_code < 300:
+                raise provider_error("meta", "send_catalog", response, (config.WA_TOKEN,))
+            record_provider_message_id(response)
+        return True, None
+    except requests.exceptions.RequestException as error:
+        return False, catalog_delivery_failure("portafolio", provider_transport_error("meta", "send_catalog", error))
+    except (FileDeliveryError, ProviderError) as error:
+        return False, catalog_delivery_failure("portafolio", error)
+
+
+def share_portfolio_fallback(phone: str, failed_files: list[str]) -> bool:
+    """Cover rejected Tanaka portfolio attachments with a single verified public link."""
+    policy = load_business_policy(config.BUSINESS_ID)
+    primary = policy.primary_catalog_id
+    if not policy.photo_portfolio_pdf_fallback or not failed_files:
+        return False
+    photos = active_photo_portfolio(FILE_CATALOG, primary)
+    if not set(failed_files).issubset({primary, *photos}):
+        return False
+    try:
+        single_photo = failed_files[0] if len(failed_files) == 1 and failed_files[0] in photos else ""
+        asset = current_catalog_for_whatsapp(single_photo) if single_photo else None
+        if asset and asset[2] == "image":
+            text = f"Puedes abrir la ficha que faltó aquí 😊\n{asset[0]}"
+        else:
+            asset = current_catalog_for_whatsapp(primary) if primary in FILE_CATALOG else None
+            if not asset or asset[2] != "document":
+                return False
+            text = f"Aquí puedes consultar el portafolio completo 😊\n{asset[0]}"
+        if not send_whatsapp_message(phone, text):
+            return False
+    except Exception as error:
+        operational_event("CATALOG_LINK_FALLBACK", phone=phone, stage="CATALOG",
+                          reason=type(error).__name__, result="unavailable")
+        return False
+    save_message_log(phone, "model", text)
+    save_message_log(phone, "system", f"Enlace de catálogo compartido: {', '.join(failed_files)}")
+    operational_event("CATALOG_LINK_FALLBACK", phone=phone, stage="CATALOG",
+                      reason="attachment_unavailable", result="accepted")
+    return True
 
 
 def upload_chatwoot_attachment_to_meta(attachment_url: str, fallback_mime_type: str = "application/octet-stream", filename: str = "archivo", *, attachment_created_at=None) -> str:
@@ -1466,6 +1665,11 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
             from payment_reviews import parallel_payment_review_enabled
             photo = classify_photo(supabase, archive, sender_phone, current_trace().get("source_event_id"),
                                    attachment, message_body)
+            checkout = (state_record.get("customer_data") or {}).get("_chatty_checkout") or {}
+            if (photo.get("kind") in {"needs_review", "unavailable"} and attachment
+                    and attachment.get("availability") == "ready" and checkout.get("accepted") is True
+                    and checkout.get("method") in {"transfer", "bold", "bancolombia", "nequi", "daviplata", "link"}):
+                photo = {"kind": "possible_receipt", "basis": "payment_checkout_requires_review"}
             metadata["photo_triage"] = photo
             if photo.get("kind") == "possible_receipt" and parallel_payment_review_enabled(config):
                 metadata["payment_review_required"] = True
@@ -1650,9 +1854,26 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
             if not handoff or handoff.get("status") != "created":
                 ai_turn.response = "Tu solicitud requiere revisión del equipo. La atención humana sigue pendiente; todavía no he podido confirmar que un asesor la haya recibido."
         primary_delivered = not bool(ai_turn.response)
+        is_photo_portfolio = getattr(ai_turn, "photo_portfolio", False)
+        use_carousel = bool(is_photo_portfolio and len(ai_turn.requested_files) >= 2
+                            and load_business_policy(config.BUSINESS_ID).photo_portfolio_carousel)
         delivered_files = []
         file_errors = []
-        if ai_turn.send_files_before_response:
+        carousel_link_shared = False
+        if use_carousel:
+            delivered, failure = deliver_photo_carousel(sender_phone, ai_turn.requested_files)
+            if delivered:
+                delivered_files = list(ai_turn.requested_files)
+                save_message_log(sender_phone, "model", _PHOTO_PORTFOLIO_TEXT)
+            else:
+                file_errors.append(failure)
+                if failure.attachment_rejected:
+                    carousel_link_shared = share_portfolio_fallback(sender_phone, ai_turn.requested_files)
+                else:
+                    # The carousel could already be visible. Let the existing
+                    # outcome-recovery path handle the unsettled provider attempt.
+                    ai_turn.response = ""
+        elif ai_turn.send_files_before_response:
             for file_id in ai_turn.requested_files:
                 delivered, technical_error = deliver_presaved_file(sender_phone, file_id)
                 if delivered:
@@ -1660,13 +1881,23 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                     save_message_log(sender_phone, "model", f"[Archivo enviado: {file_id}]")
                 elif technical_error:
                     file_errors.append(technical_error)
-        if ai_turn.send_files_before_response and ai_turn.requested_files and not delivered_files:
+                if not delivered and is_photo_portfolio:
+                    break
+        if ((ai_turn.send_files_before_response or use_carousel) and ai_turn.requested_files
+                and not delivered_files and ai_turn.response):
             ai_turn.response = without_unsent_file_claims(ai_turn.response)
+        accepted_payment = None
         if ai_turn.response:
+            quality = getattr(ai_turn, "reply_quality", ())
             send_whatsapp_message(sender_phone, ai_turn.response)
-            save_message_log(sender_phone, "model", ai_turn.response)
+            accepted_payment = getattr(ai_turn, "payment_readiness", None) if current_trace().get("provider_message_id") else None
+            sent_metadata = {"reply_quality_v1": list(quality)} if quality else {}
+            if accepted_payment:
+                sent_metadata["payment_readiness"] = accepted_payment
+            with message_trace(**sent_metadata):
+                save_message_log(sender_phone, "model", ai_turn.response)
             primary_delivered = True
-        if not ai_turn.send_files_before_response:
+        if not use_carousel and not ai_turn.send_files_before_response:
             for file_id in ai_turn.requested_files:
                 delivered, technical_error = deliver_presaved_file(sender_phone, file_id)
                 if delivered:
@@ -1674,36 +1905,48 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                     save_message_log(sender_phone, "model", f"[Archivo enviado: {file_id}]")
                 elif technical_error:
                     file_errors.append(technical_error)
+                if not delivered and is_photo_portfolio:
+                    break
         if delivered_files:
             save_message_log(sender_phone, "system", f"Archivos enviados: {', '.join(delivered_files)}")
         failed_files = [file_id for file_id in ai_turn.requested_files if file_id not in delivered_files]
+        shared_fallback = carousel_link_shared or bool(
+            not use_carousel and file_errors and all(getattr(error, "attachment_rejected", False) for error in file_errors)
+            and share_portfolio_fallback(sender_phone, failed_files)
+        )
         if failed_files:
-            technical_summary = "; ".join(file_errors) or "fallo_no_clasificado"
-            save_message_log(
-                sender_phone,
-                "system",
-                f"ERROR enviando archivos: {', '.join(failed_files)}. Detalle técnico: {technical_summary}",
-            )
-        if failed_files and not getattr(ai_turn, "catalog_support_only", False):
+            technical_summary = "; ".join(map(str, file_errors)) or "fallo_no_clasificado"
+            if shared_fallback:
+                operational_event("CATALOG_ATTACHMENT_FAILED", phone=sender_phone, stage="CATALOG",
+                                  reason="attachment_rejected", result="link_accepted",
+                                  catalog_ids=failed_files, technical_detail=technical_summary)
+            else:
+                save_message_log(
+                    sender_phone,
+                    "system",
+                    f"ERROR enviando archivos: {', '.join(failed_files)}. Detalle técnico: {technical_summary}",
+                )
+        if failed_files and not shared_fallback and not getattr(ai_turn, "catalog_support_only", False):
             reason = (
                 "No se pudo entregar el catálogo solicitado. "
                 f"Archivos afectados: {', '.join(failed_files)}. Un asesor debe enviarlo manualmente."
             )
             pause_bot_for_handoff(sender_phone, reason)
+            customer_notice = (
+                "Perdón, no pude adjuntar el catálogo. Se necesita revisión del equipo para enviártelo manualmente."
+                if human_handoffs_enabled(config) else
+                "No pude adjuntar el archivo en este momento. Puedes pedírmelo de nuevo más adelante."
+            )
+            if is_photo_portfolio and delivered_files:
+                customer_notice = (
+                    "El portafolio en fotos quedó incompleto. El equipo puede ayudarte con las fotos que faltan."
+                    if human_handoffs_enabled(config) else "El portafolio en fotos quedó incompleto."
+                )
             try:
                 (_send_crm_handoff_notice if uses_crm(config) else send_whatsapp_message)(
-                    sender_phone,
-                    ("Perdón, no pude adjuntar el catálogo. Se necesita revisión del equipo para enviártelo manualmente."
-                     if human_handoffs_enabled(config) else
-                     "No pude adjuntar el archivo en este momento. Puedes pedírmelo de nuevo más adelante."),
+                    sender_phone, customer_notice,
                 )
-                save_message_log(
-                    sender_phone,
-                    "model",
-                    ("Perdón, no pude adjuntar el catálogo. Se necesita revisión del equipo para enviártelo manualmente."
-                     if human_handoffs_enabled(config) else
-                     "No pude adjuntar el archivo en este momento. Puedes pedírmelo de nuevo más adelante."),
-                )
+                save_message_log(sender_phone, "model", customer_notice)
             except Exception as exc:
                 print(f"[FILE DELIVERY ERROR] Could not send customer fallback: {sanitize_text(exc, (config.WA_TOKEN,))}")
         new_state = get_or_create_customer_state(sender_phone)
@@ -1720,7 +1963,8 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                 not_before = None
             plan = follow_up_plan(ai_turn.response, delivered_files, ai_turn.follow_up_message,
                                   customer_message=message_body, state=new_state, handoff_requested=getattr(ai_turn, "handoff_requested", False),
-                                  not_before=not_before)
+                                  not_before=not_before, business_id=config.BUSINESS_ID,
+                                  payment_quote_id=accepted_payment.get("quote_id") if accepted_payment else None)
             if plan is None:
                 operational_event("FOLLOW_UP_SKIPPED", phone=sender_phone, stage="DECISION",
                                   reason=follow_up_suppression_reason(message_body, state=new_state,
@@ -1852,7 +2096,7 @@ def _handle_advisor_file_command(data: dict, conversation_id) -> bool:
                         delivered, technical_error = deliver_presaved_file(phone, catalog_id)
                         if not delivered:
                             raise ProviderError("meta", "advisor_catalog_command", None,
-                                                message=technical_error or "catalog_delivery_not_confirmed")
+                                                message=str(technical_error or "catalog_delivery_not_confirmed"))
                         # Set this before local logging/feedback: those failures
                         # must never trigger another customer-facing media POST.
                         accepted = True

@@ -131,7 +131,8 @@ CREATE TABLE IF NOT EXISTS public.catalog_assets (
 );
 ALTER TABLE public.catalog_assets
   ADD COLUMN IF NOT EXISTS content_type text,
-  ADD COLUMN IF NOT EXISTS size_bytes bigint;
+  ADD COLUMN IF NOT EXISTS size_bytes bigint,
+  ADD COLUMN IF NOT EXISTS portfolio_photo_ids text[] CHECK (cardinality(portfolio_photo_ids) BETWEEN 1 AND 10);
 ALTER TABLE public.catalog_assets
   DROP CONSTRAINT IF EXISTS catalog_assets_description_check;
 ALTER TABLE public.catalog_assets
