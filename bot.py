@@ -884,8 +884,6 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 ),
             ) if not is_image and (not wholesale_minimum or purchase_type == "mayorista") else (None, [])
         )
-        if wholesale_self_service and _routine_wholesale_handoff(deterministic_b2b_reason):
-            deterministic_b2b_reason, deterministic_b2b_files = None, []
         if deterministic_b2b_reason and handoffs_enabled:
             trigger_handoff = True
             reason = deterministic_b2b_reason
@@ -893,7 +891,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 "Gracias por contarnos sobre tu proyecto 😊 "
                 "Nuestro equipo comercial revisará contigo los detalles."
             )
-        elif meets_minimum and handoffs_enabled and not wholesale_self_service:
+        elif meets_minimum and handoffs_enabled and not policy.standard_wholesale_self_service:
             trigger_handoff = True
             reason = f"B2B_HIGH_VALUE: subtotal de productos desde {minimum_label} COP"
         presentation_reason = unregistered_presentation_reason(text, SYSTEM_INSTRUCTION) if not is_image else None
@@ -1119,7 +1117,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             print(f"[IA HANDOFF TRIGGERED] Razón: {reason}")
             pause_bot_for_handoff(phone, reason)
         follow_up_message = str(ai_data.get("follow_up_message") or "").strip() if "follow_up_message" in ai_data else None
-        if ((not handoffs_enabled or routine_wholesale_handoff) and follow_up_message
+        if (not handoffs_enabled and follow_up_message
                 and _bot_only_customer_response(follow_up_message) != follow_up_message):
             follow_up_message = ""
         try:
