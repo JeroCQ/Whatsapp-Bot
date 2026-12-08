@@ -56,6 +56,60 @@ def _mock_followup_execution(monkeypatch):
     monkeypatch.setattr(main, "next_eligible_contact_at", lambda now, **k: now)
 
 
+def test_return_to_ai_only_restores_untouched_future_follow_up(monkeypatch):
+    import fakeredis
+    import payment_reviews
+    import queue_client
+
+    phone = "573000000001"
+    redis = fakeredis.FakeRedis()
+    monkeypatch.setenv("BUSINESS_ID", "tanaka")
+    monkeypatch.setenv("WA_PHONE_NUMBER_ID", "test-tanaka")
+    monkeypatch.setattr(main.config, "BUSINESS_ID", "tanaka")
+    monkeypatch.setattr(main.config, "WA_PHONE_NUMBER_ID", "test-tanaka")
+    monkeypatch.setattr(queue_client, "get_queue", lambda: types.SimpleNamespace(connection=redis))
+    monkeypatch.setattr(main, "follow_ups_enabled", lambda: True)
+    monkeypatch.setattr(main, "queue_enabled", lambda: True)
+    monkeypatch.setattr(payment_reviews, "payment_review_context", lambda *args: None)
+    monkeypatch.setattr(main, "get_or_create_customer_state", lambda *args: {"current_state": "GREETING"})
+
+    reference = main.datetime.now(main.timezone.utc) - main.timedelta(minutes=125)
+    first = (reference + main.timedelta(minutes=120)).isoformat()
+    final = (reference + main.timedelta(minutes=235)).isoformat()
+    expiry = (reference + main.timedelta(hours=24)).isoformat()
+    history = [{"role": "user", "content": "¿Qué productos tienen?", "created_at": reference.isoformat(),
+                "metadata": {"source_event_id": "inbound", "received_at": reference.isoformat()}}]
+    monkeypatch.setattr(main, "get_message_logs", lambda *args, **kwargs: history)
+    monkeypatch.setattr(main, "get_control_store", lambda: types.SimpleNamespace(
+        get_control=lambda phone: {"phase": "ai", "version": 3, "window_expires_at": expiry},
+    ))
+    queued = []
+    monkeypatch.setattr(main, "enqueue_in", lambda *args, **kwargs: queued.append((args, kwargs)))
+
+    queue_client.record_customer_activity(phone, reference, "inbound")
+    token = queue_client.register_follow_up(phone, 14400, reference_at=reference, event_id="inbound",
+        resume_plan=json.dumps({"stage": "CATALOG_SENT", "reference": reference.isoformat(), "event": "inbound",
+                               "version": 1, "close_attempt": 2, "attempts": [(1, "pasado", first), (2, "", final)]}))
+    queue_client.suspend_follow_up(phone)
+    assert queue_client.reserve_follow_up_attempt(phone, token, "CATALOG_SENT", 2)["status"] == "stale"
+
+    history.append({"role": "asesor", "metadata": {"delivery_status": "accepted"}})
+    main.resume_follow_up_sequence(phone, 3)
+    assert queued == []
+    history.pop()
+    main.resume_follow_up_sequence(phone, 3)
+    main.resume_follow_up_sequence(phone, 3)
+    assert len(queued) == 1
+    args, kwargs = queued[0]
+    assert args[2:] == (phone, token, "", "CATALOG_SENT", 2, final, expiry)
+    assert kwargs["reference_at"] == reference.isoformat()
+    assert kwargs["contextual_close"] and kwargs["resumed"] and kwargs["crm_control_version"] == 3
+
+    queue_client.record_customer_activity(phone, main.datetime.now(main.timezone.utc), "new-inbound")
+    assert queue_client.suspended_follow_up_plan(phone) is None
+    assert queue_client.reserve_follow_up_attempt(phone, token, "CATALOG_SENT", 2)["status"] == "stale"
+
+
 def _mock_durable_handoff(monkeypatch):
     request = {"request_id": "request", "status": "pending", "attempts": 1}
     monkeypatch.setattr(main.handoff_delivery, "ensure_request", lambda *a: request)

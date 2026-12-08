@@ -66,6 +66,9 @@ from queue_client import (
     begin_follow_up_send,
     finish_follow_up_attempt,
     record_customer_activity,
+    restore_follow_up_attempt,
+    suspend_follow_up,
+    suspended_follow_up_plan,
     claim_internal_alert,
     follow_ups_enabled,
 )
@@ -310,7 +313,8 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
                              stage: str = "LEGACY", attempt: int = 1,
                              scheduled_at: str = "", meta_window_expires_at: str = "", *,
                              business_id=None, phone_number_id=None, reference_at=None, source_event_id="", preflight_retry=0,
-                             crm_control_version=None, contextual_close=False, payment_quote_id=None):
+                             crm_control_version=None, contextual_close=False, payment_quote_id=None,
+                             resumed=False):
     """Legacy positional jobs remain loadable; every send uses the current guard."""
     if (business_id is not None and business_id != config.BUSINESS_ID) or (phone_number_id is not None and str(phone_number_id) != str(config.WA_PHONE_NUMBER_ID)):
         return {"status": "wrong_deployment"}
@@ -376,7 +380,7 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
         policy = load_business_policy(config.BUSINESS_ID)
 
         def requeue(target, reason, *, preflight_failure=False):
-            if contextual_close:
+            if contextual_close or resumed:
                 return event(reason)
             if preflight_failure and preflight_retry >= 2:
                 return event("preflight_recovery_exhausted")
@@ -413,6 +417,8 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
             if not_before and not_before > now:
                 return requeue(not_before, "agreed_customer_date")
             logs = get_message_logs(phone_number, limit=50)
+            if resumed and not _can_resume_follow_up(phone_number, state, logs, reference, source_event_id):
+                return event("return_follow_up_context_changed")
             if stage == "PAYMENT_PENDING":
                 checkout = (state.get("customer_data") or {}).get("_chatty_checkout") or {}
                 if not payment_quote_id or checkout.get("revision") != payment_quote_id or not any(
@@ -589,8 +595,17 @@ def schedule_follow_up_sequence(phone_number: str, plan, *, customer_message_rec
             operational_event("FOLLOW_UP_SKIPPED", phone=phone_number, stage=plan.stage,
                               reason="outside_whatsapp_window_no_template", result="not_scheduled")
             return
+        source_event_id = current_trace().get("source_event_id", "")
+        resume_plan = ""
+        if (control_kwargs and source_event_id and
+                plan.stage in {"FIRST_RESPONSE", "CATALOG_SENT"} and not agreed_not_before):
+            resume_plan = json.dumps({
+                "stage": plan.stage, "reference": window_start.isoformat(), "event": source_event_id,
+                "version": control_kwargs["crm_control_version"], "close_attempt": close_attempt,
+                "attempts": [(item.attempt, item.message, item.send_at.isoformat()) for item in eligible],
+            })
         token = register_follow_up(phone_number, int((eligible[-1].send_at - now).total_seconds()),
-                                   reference_at=window_start, event_id=current_trace().get("source_event_id", ""))
+                                   reference_at=window_start, event_id=source_event_id, resume_plan=resume_plan)
         for item in eligible:
             attempt, scheduled = item.attempt, item.send_at
             contextual_close = attempt == close_attempt
@@ -599,7 +614,7 @@ def schedule_follow_up_sequence(phone_number: str, plan, *, customer_message_rec
                 seconds, send_scheduled_follow_up, phone_number, token,
                 plan.messages[attempt - 1], plan.stage, attempt, scheduled.isoformat(),
                 expiry.isoformat(), business_id=config.BUSINESS_ID, phone_number_id=config.WA_PHONE_NUMBER_ID,
-                reference_at=window_start.isoformat(), source_event_id=current_trace().get("source_event_id", ""),
+                reference_at=window_start.isoformat(), source_event_id=source_event_id,
                 **({"contextual_close": True} if contextual_close else {}),
                 **({"payment_quote_id": plan.payment_quote_id} if getattr(plan, "payment_quote_id", None) else {}),
                 **control_kwargs,
@@ -611,6 +626,78 @@ def schedule_follow_up_sequence(phone_number: str, plan, *, customer_message_rec
     except Exception as exc:
         operational_event("FOLLOW_UP_SKIPPED", phone=phone_number, stage=plan.stage,
                           reason="queue_failure", result=type(exc).__name__)
+
+
+def _can_resume_follow_up(phone, state, logs, reference, source_event_id):
+    if not state or not reference or not source_event_id or not logs:
+        return False
+    latest = next((row for row in reversed(logs) if row.get("role") == "user"), {})
+    metadata = latest.get("metadata") or {}
+    if (metadata.get("source_event_id") != source_event_id
+            or parse_timestamp(metadata.get("received_at")) != reference
+            or follow_up_suppression_reason(latest.get("content"), state=state)):
+        return False
+    data = state.get("customer_data") or {}
+    order = ((data.get("_human_context") or {}).get("current_order") or {})
+    if (state.get("pending_order") or (data.get("_chatty_checkout") or {}).get("accepted") is True
+            or state.get("current_state") in {"PAYMENT_PENDING", "PICKUP_INSTRUCTIONS"}
+            or order.get("status") in {"in_progress", "awaiting_payment", "needs_review"}):
+        return False
+    if any(
+        (row.get("role") == "asesor" and (row.get("metadata") or {}).get("delivery_status") not in {"failed", "cancelled"})
+        or (row.get("metadata") or {}).get("payment_review_required") is True
+        for row in logs if (parse_timestamp(row.get("created_at")) or reference) >= reference
+    ):
+        return False
+    from payment_reviews import payment_review_context
+    return payment_review_context(phone, logs) is None
+
+
+def resume_follow_up_sequence(phone, version):
+    """Resume only an untouched attempt whose original appointment is still ahead."""
+    if not follow_ups_enabled() or not queue_enabled():
+        return
+    try:
+        snapshot = suspended_follow_up_plan(phone)
+        if not snapshot:
+            return
+        saved = json.loads(snapshot)
+        token, plan = saved["token"], saved["plan"]
+        reference = parse_timestamp(plan["reference"])
+        now = datetime.now(timezone.utc)
+        if not reference or not reference <= now < reference + timedelta(minutes=TANAKA_COMMERCIAL_WINDOW_MINUTES):
+            return
+        control = get_control_store().get_control(phone)
+        if control["phase"] != "ai" or control["version"] != version or version <= plan["version"]:
+            return
+        expiry = reference + timedelta(hours=24)
+        if parse_timestamp(control.get("window_expires_at")) != expiry:
+            return
+        state = get_or_create_customer_state(phone)
+        logs = get_message_logs(phone, limit=50)
+        if not _can_resume_follow_up(phone, state, logs, reference, plan["event"]):
+            return
+        stage = plan["stage"]
+        deadline = reference + timedelta(minutes=TANAKA_COMMERCIAL_WINDOW_MINUTES)
+        for attempt, message, scheduled_at in plan["attempts"]:
+            due = parse_timestamp(scheduled_at)
+            if not due or not now < due < deadline:
+                continue
+            if not restore_follow_up_attempt(phone, token, stage, attempt, version, snapshot):
+                continue
+            enqueue_in(
+                int((due - now).total_seconds()) + 1, send_scheduled_follow_up, phone, token, message,
+                stage, attempt, scheduled_at, expiry.isoformat(), business_id=config.BUSINESS_ID,
+                phone_number_id=config.WA_PHONE_NUMBER_ID, reference_at=plan["reference"],
+                source_event_id=plan["event"], crm_control_version=version, resumed=True,
+                contextual_close=attempt == plan["close_attempt"],
+                job_id=f"follow-up-return-{config.BUSINESS_ID}-{token}-{version}-{attempt}",
+            )
+            operational_event("FOLLOW_UP_REPROGRAMMED", phone=phone, stage=stage,
+                              reason="returned_to_ai", attempt=attempt, scheduled_at=due, result="queued")
+    except Exception as exc:
+        operational_event("FOLLOW_UP_SKIPPED", phone=phone, stage="ACTIVE",
+                          reason="return_follow_up_unavailable", result=type(exc).__name__)
 
 
 def send_whatsapp_media(to_number: str, media_id: str, media_type: str, caption: str = None, filename: str = None):
@@ -2590,6 +2677,8 @@ app.include_router(create_control_router(config, lambda: get_control_store(),
     lambda phone, text: send_whatsapp_message(phone, text), get_message_logs,
     invalidate_follow_up, phone_lock,
     media_factory=lambda: MediaService(config, supabase),
+    suspend_followup=suspend_follow_up if uses_crm(config) else None,
+    resume_followup=resume_follow_up_sequence if uses_crm(config) else None,
     send_media=lambda phone, media_id, kind, caption, filename:
         send_whatsapp_media(phone, media_id, kind, caption, filename)))
 app.include_router(create_source_router(config, lambda: get_source_reader()))
