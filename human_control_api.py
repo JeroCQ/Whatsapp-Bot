@@ -73,6 +73,8 @@ def create_router(
     *,
     media_factory: Any = None,
     send_media: Any = None,
+    suspend_followup: Any = None,
+    resume_followup: Any = None,
 ) -> APIRouter:
     """Callbacks are the bot's existing send/history/coordination functions."""
     router = APIRouter()
@@ -262,7 +264,11 @@ def create_router(
             {"reason": body.reason},
         )
         # The RPC already cancels tokens atomically. Retain the bot's existing cancellation hook.
-        invalidate_followup(phone)
+        control = value.get("control") or {}
+        if suspend_followup is None:
+            invalidate_followup(phone)
+        elif control.get("phase") in {"human", "pausing"} and control.get("version") == body.expected_version + 1:
+            suspend_followup(phone)
         return mutation_response(value)
 
     @router.post(base + "/close")
@@ -280,10 +286,14 @@ def create_router(
             body.expected_version,
             {"reason": body.reason},
         )
-        invalidate_followup(phone)
+        if resume_followup is None:
+            invalidate_followup(phone)
         if value.get("status") == "confirmed":
             from payment_reviews import resume_notice
             resume_notice(config, phone, body.command_id)
+            control = value.get("control") or {}
+            if resume_followup and control.get("phase") == "ai" and control.get("version") == body.expected_version + 1:
+                resume_followup(phone, control["version"])
         return mutation_response(value)
 
     @router.post(base + "/transfer")

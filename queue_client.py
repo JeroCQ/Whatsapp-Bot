@@ -90,7 +90,7 @@ def _follow_up_key(phone_number: str) -> str:
     return f"{_FOLLOW_UP_TOKEN_PREFIX}{phone_number}"
 
 
-def register_follow_up(phone_number: str, ttl_seconds: int, *, reference_at=None, event_id="") -> str:
+def register_follow_up(phone_number: str, ttl_seconds: int, *, reference_at=None, event_id="", resume_plan="") -> str:
     """Store the current reminder token in Redis, replacing an older reminder."""
     queue = get_queue()
     if queue is None:
@@ -100,7 +100,7 @@ def register_follow_up(phone_number: str, ttl_seconds: int, *, reference_at=None
     # accumulating permanent per-customer state.
     result = follow_up_operation(queue.connection, "register", phone_number, token,
                                 now=reference_at, ttl_seconds=max(8 * 86400, int(ttl_seconds) + 86400),
-                                provider_message_id=event_id)
+                                provider_message_id=event_id, plan=resume_plan)
     if result["status"] != "registered":
         raise ValueError("stale_customer_activity")
     return token
@@ -114,6 +114,23 @@ def invalidate_follow_up(phone_number: str):
             follow_up_operation(queue.connection, "invalidate", phone_number)
     except Exception as exc:
         logger.warning("Could not invalidate follow-up for %s: %s", phone_number, exc)
+
+
+def suspend_follow_up(phone_number: str):
+    return _follow_up_operation("suspend", phone_number)
+
+
+def suspended_follow_up_plan(phone_number: str):
+    from follow_up_store import keys
+
+    queue = get_queue()
+    if queue is not None:
+        return queue.connection.get(keys(phone_number)[-1])
+
+
+def restore_follow_up_attempt(phone_number, token, stage, attempt, version, snapshot):
+    return _follow_up_operation("restore", phone_number, token, stage, attempt,
+                                outcome=str(version), plan=snapshot)["status"] == "restored"
 
 
 def claim_follow_up(phone_number: str, token: str) -> bool:
