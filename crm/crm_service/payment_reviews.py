@@ -8,7 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 
 from crm_service.classification import EPOCH, timestamp
-from crm_service.models import AuditEvent, CRMConversation, SourceMessage
+from crm_service.models import AuditEvent, CRMConversation, SourceConversation, SourceMessage
 
 DECISIONS = ("verified", "dismissed")
 NOTICE_STATUSES = ("queued", "sent", "deferred", "failed", "unknown")
@@ -93,12 +93,14 @@ def register_payment_order(session: Session, business: str, phone: str, source_i
     receipt = session.get(SourceMessage, (business, source_id))
     if receipt is None or receipt.phone_number != phone or not candidate(receipt):
         raise ValueError("payment_review_receipt_not_found")
-    verified = session.scalar(select(SourceMessage.source_id).where(
+    verified = session.scalar(select(SourceMessage).where(
         *linked_decision(SourceMessage, receipt), SourceMessage.message_metadata["source"].as_string() == "payment_review",
         SourceMessage.message_metadata["payment_review"]["status"].as_string() == "verified",
     ).limit(1))
     if verified is None:
         raise ValueError("order_requires_verified_payment")
+    if verified.message_metadata["payment_review"].get("checkout_revision"):
+        raise ValueError("structured_order_registration_required")
     key = str(uuid5(NAMESPACE_URL, f"chatty:payment-order:{business}:{phone}:{source_id}"))
     session.execute(insert(AuditEvent.__table__).values(
         id=key, business_id=business, phone_number=phone, profile=actor, action=ORDER_REGISTRATION,
@@ -135,12 +137,19 @@ def payment_reviews(session: Session, keys: list[tuple[str, str]]) -> dict[tuple
         return {}
     receipt, decision = aliased(SourceMessage), aliased(SourceMessage)
     evidence = decision.message_metadata["payment_review"]
+    notice = aliased(SourceMessage)
+    last_notice = (
+        select(notice.message_metadata["payment_review"]["notice_status"].as_string())
+        .where(*linked_decision(notice, receipt), notice.message_metadata["source"].as_string() == "payment_review_notice")
+        .order_by(notice.source_id.desc()).limit(1).correlate(receipt).scalar_subquery()
+    )
     latest = (
-        select(evidence["status"].as_string().label("status"), evidence["notice_status"].as_string().label("notice"),
+        select(evidence["status"].as_string().label("status"),
+               func.coalesce(last_notice, evidence["notice_status"].as_string()).label("notice"),
                evidence["checkout_revision"].as_string().label("checkout_revision"),
                evidence["amount_cop"].as_integer().label("amount_cop"),
                decision.created_at.label("decision_at"))
-        .where(*linked_decision(decision, receipt))
+        .where(*linked_decision(decision, receipt), decision.message_metadata["source"].as_string() == "payment_review")
         .order_by(decision.source_id.desc()).limit(1).correlate(receipt).lateral()
     )
     partition = (receipt.business_id, receipt.phone_number)
@@ -175,7 +184,13 @@ def confirmed_evidence(value: Any, receipt_id: int, decision: str) -> dict[str, 
     notice = value.get("notice_status")
     if notice is not None and notice not in NOTICE_STATUSES:
         raise ValueError("payment_review_notice_invalid")
-    return {"source_message_id": receipt_id, "status": decision, "notice_status": notice}
+    evidence = {"source_message_id": receipt_id, "status": decision, "notice_status": notice}
+    revision, amount = value.get("checkout_revision"), value.get("amount_cop")
+    if revision is not None or amount is not None:
+        if not isinstance(revision, str) or not revision or type(amount) is not int or amount <= 0:
+            raise ValueError("payment_review_checkout_evidence_invalid")
+        evidence.update(checkout_revision=revision, amount_cop=amount)
+    return evidence
 
 
 def project_confirmed_review(session: Session, business: str, phone: str, receipt_id: int,
@@ -208,5 +223,9 @@ def project_confirmed_review(session: Session, business: str, phone: str, receip
                 or persisted.role != "system" or persisted.message_metadata.get("source") != source):
             raise ValueError("payment_review_log_conflict")
         confirmed_evidence(persisted.message_metadata.get("payment_review"), receipt_id, decision)
+    source_row = session.get(SourceConversation, (business, phone))
+    if source_row is not None:
+        # The next sync may see the same log already stored by this endpoint.
+        source_row.dirty = True
     current = payment_reviews(session, [(business, phone)]).get((business, phone))
     return {**evidence, "pending_count": current["pending_count"] if current else 0}

@@ -156,10 +156,10 @@ class CommandCoordinator:
             raise BotGatewayError("crm_conversation_not_found", 404)
         if kind != "dismiss":
             crm.bucket = "ai_active"
-        payment_notices = {key: value for key, value in crm.classification.get("notification_events", {}).items()
-                           if value.get("kind") == "payment_review"}
+        pending_notices = {key: value for key, value in crm.classification.get("notification_events", {}).items()
+                           if value.get("kind") in {"payment_review", "order_registration"}}
         crm.classification = {
-            **crm.classification, "bucket": crm.bucket, "in_human_inbox": False, "notification_events": payment_notices,
+            **crm.classification, "bucket": crm.bucket, "in_human_inbox": False, "notification_events": pending_notices,
             **({"priority": 0, "priority_reason": "no_human_attention_required", "attention_since": None,
                 "waiting_seconds": 0} if kind != "dismiss" else {}),
             "inbox_release": {"command_id": command.command_id, "at": now().isoformat(), "kind": kind,
