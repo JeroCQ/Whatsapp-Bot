@@ -24,7 +24,8 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from config import config
 from http_client import get, put
 from database import supabase
-from file_catalog import catalog_prompt, load_file_catalog, merge_managed_catalogs
+from file_catalog import MAX_PORTFOLIO_PHOTOS, catalog_prompt, load_file_catalog, merge_managed_catalogs
+from follow_up_policy import load_business_policy
 
 
 CLIENT_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -87,6 +88,11 @@ class CatalogMetadata(BaseModel):
         if not CATALOG_ID_RE.fullmatch(value):
             raise ValueError("catalog_id debe usar catalogo_ seguido de minúsculas, números o guion bajo")
         return value
+
+
+class CatalogPhotoPortfolio(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    portfolio_photo_ids: list[str] = Field(max_length=MAX_PORTFOLIO_PHOTOS)
 
 
 class GeminiProviderError(Exception):
@@ -1029,26 +1035,18 @@ def upload_catalog(file: Annotated[UploadFile, File()], client_name: str | None 
 
 def catalog_rows(client_name: str) -> list[dict]:
     """Read catalog metadata only from this deployment's isolated business."""
-    return (
+    rows = (
         supabase.table("catalog_assets").select("*")
         .eq("business_id", client_name).order("created_at").execute().data or []
     )
+    primary_id = load_business_policy(client_name).primary_catalog_id
     for row in rows:
-        filename = row.get("filename")
-        content_type = row.get("content_type")
-        row["public_url"] = (
-            config.catalog_public_url(
-                client_name,
-                PurePosixPath(filename).suffix.lstrip("."),
-                row["catalog_id"],
-            )
-            if filename else None
-        )
-        # Keep both naming styles accepted by current Lovable cards.
-        row["media_type"] = row.get("media_type") or (
-            "image" if content_type and content_type.startswith("image/") else "document"
-        )
+        row["supports_photo_portfolio"] = row["catalog_id"] == primary_id and "portfolio_photo_ids" in row
     return rows
+
+
+def active_portfolio_row(rows: list[dict]) -> dict | None:
+    return next((row for row in rows if row["supports_photo_portfolio"] and row.get("portfolio_photo_ids")), None)
 
 
 def enrich_catalog_row(row: dict, client_name: str, storage: CatalogStorageAdapter) -> dict:
@@ -1107,7 +1105,7 @@ def catalog_prompt_preview(client_name: str = Query(min_length=1)):
     )
     return {
         "client_name": client_name,
-        "prompt": catalog_prompt(effective),
+        "prompt": catalog_prompt(effective, primary_catalog_id=load_business_policy(client_name).primary_catalog_id),
         "catalog_ids": list(effective),
     }
 
@@ -1175,7 +1173,7 @@ def catalog_prompt_preview(client_name: str = Query(min_length=1)):
     )
     return {
         "client_name": client_name,
-        "prompt": catalog_prompt(effective),
+        "prompt": catalog_prompt(effective, primary_catalog_id=load_business_policy(client_name).primary_catalog_id),
         "catalog_ids": list(effective),
     }
 
@@ -1243,7 +1241,7 @@ def catalog_prompt_preview(client_name: str = Query(min_length=1)):
     )
     return {
         "client_name": client_name,
-        "prompt": catalog_prompt(effective),
+        "prompt": catalog_prompt(effective, primary_catalog_id=load_business_policy(client_name).primary_catalog_id),
         "catalog_ids": list(effective),
     }
 
@@ -1311,7 +1309,7 @@ def catalog_prompt_preview(client_name: str = Query(min_length=1)):
     )
     return {
         "client_name": client_name,
-        "prompt": catalog_prompt(effective),
+        "prompt": catalog_prompt(effective, primary_catalog_id=load_business_policy(client_name).primary_catalog_id),
         "catalog_ids": list(effective),
     }
 
@@ -1379,7 +1377,7 @@ def catalog_prompt_preview(client_name: str = Query(min_length=1)):
     )
     return {
         "client_name": client_name,
-        "prompt": catalog_prompt(effective),
+        "prompt": catalog_prompt(effective, primary_catalog_id=load_business_policy(client_name).primary_catalog_id),
         "catalog_ids": list(effective),
     }
 
@@ -1452,7 +1450,7 @@ def catalog_prompt_preview(client_name: str = Query(min_length=1)):
     )
     return {
         "client_name": client_name,
-        "prompt": catalog_prompt(effective),
+        "prompt": catalog_prompt(effective, primary_catalog_id=load_business_policy(client_name).primary_catalog_id),
         "catalog_ids": list(effective),
     }
 
@@ -1476,14 +1474,29 @@ def create_catalog(metadata: CatalogMetadata, client_name: str = Query(min_lengt
 
 
 @router.patch("/catalogs/{catalog_id}")
-def rename_catalog(catalog_id: str, metadata: CatalogMetadata, client_name: str = Query(min_length=1)):
+def rename_catalog(catalog_id: str, metadata: CatalogMetadata | CatalogPhotoPortfolio, client_name: str = Query(min_length=1)):
     validate_deployment_client(client_name)
-    if catalog_id != metadata.catalog_id:
-        raise HTTPException(422, "El nombre de backend es estable; crea otro catálogo para cambiarlo")
+    if isinstance(metadata, CatalogPhotoPortfolio):
+        rows = {row["catalog_id"]: row for row in catalog_rows(client_name)}
+        primary = rows.get(catalog_id)
+        if not primary or not primary["supports_photo_portfolio"] or not primary.get("filename"):
+            raise HTTPException(409, "El catálogo general debe tener un archivo cargado antes de activar las fotos.")
+        photo_ids = metadata.portfolio_photo_ids
+        if len(set(photo_ids)) != len(photo_ids):
+            raise HTTPException(422, "Selecciona cada foto una sola vez.")
+        for photo_id in photo_ids:
+            photo = rows.get(photo_id)
+            if (photo_id == catalog_id or not photo or photo.get("media_type") != "image"
+                    or not photo.get("filename") or (photo.get("size_bytes") or 0) > 5 * 1024 * 1024):
+                raise HTTPException(422, "Selecciona únicamente fotos cargadas de este negocio de hasta 5 MB.")
+        changes = {"portfolio_photo_ids": photo_ids or None}
+    else:
+        if catalog_id != metadata.catalog_id:
+            raise HTTPException(422, "El nombre de backend es estable; crea otro catálogo para cambiarlo")
+        changes = {"public_name": metadata.public_name, "description": metadata.description}
     result = (
         supabase.table("catalog_assets").update({
-            "public_name": metadata.public_name,
-            "description": metadata.description,
+            **changes,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }).eq("business_id", client_name).eq("catalog_id", catalog_id).execute().data or []
     )
@@ -1575,6 +1588,11 @@ def replace_catalog_file(
             raise HTTPException(404, "Crea primero los metadatos del catálogo")
         extension, content_type = validated_catalog_format(file)
         size_bytes = uploaded_file_size(file)
+        portfolio = active_portfolio_row(catalog_rows(client_name))
+        if portfolio and catalog_id in portfolio["portfolio_photo_ids"] and (
+            not content_type.startswith("image/") or size_bytes > 5 * 1024 * 1024
+        ):
+            raise HTTPException(409, "Reemplaza esta foto por otra de hasta 5 MB o quítala primero del portafolio.")
         max_bytes = config.DASHBOARD_MAX_CATALOG_MB * 1024 * 1024
         if size_bytes > max_bytes:
             raise HTTPException(
@@ -1638,6 +1656,9 @@ def delete_catalog(catalog_id: str, client_name: str = Query(min_length=1), stor
     validate_deployment_client(client_name)
     if not CATALOG_ID_RE.fullmatch(catalog_id):
         raise HTTPException(422, "catalog_id inválido")
+    portfolio = active_portfolio_row(catalog_rows(client_name))
+    if portfolio and (catalog_id == portfolio["catalog_id"] or catalog_id in portfolio["portfolio_photo_ids"]):
+        raise HTTPException(409, "Actualiza el portafolio en fotos antes de eliminar este archivo.")
     for extension in storage.CATALOG_FORMATS:
         storage.delete_existing(client_name, extension, catalog_id)
     supabase.table("catalog_assets").delete().eq("business_id", client_name).eq("catalog_id", catalog_id).execute()

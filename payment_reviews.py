@@ -58,7 +58,7 @@ def _latest_notice(storage, phone, source_id):
     return rows[0] if rows else None
 
 
-def mark_review(storage, business, phone, source_id, decision, actor):
+def mark_review(storage, business, phone, source_id, decision, actor, *, amount_cop=None, checkout_revision=None):
     rows = storage.table("message_logs").select("metadata,role").eq("phone_number", phone).eq("id", source_id).limit(1).execute().data
     receipt = rows[0] if rows else {}
     metadata = receipt.get("metadata") or {}
@@ -76,19 +76,27 @@ def mark_review(storage, business, phone, source_id, decision, actor):
     data = {"status": decision, "actor": actor}
     if decision == "verified":
         data["notice_status"] = "queued"
-        data["order_registration_required"] = True
+        if amount_cop is not None or checkout_revision is not None:
+            states = storage.table("conversation_states").select("customer_data").eq("phone_number", phone).limit(1).execute().data
+            quote = (((states[0] if states else {}).get("customer_data") or {}).get("_chatty_checkout") or {})
+            if (not checkout_revision or quote.get("accepted") is not True or quote.get("method") == "cash"
+                    or quote.get("revision") != checkout_revision or quote.get("total_cop") != amount_cop):
+                raise PaymentReviewError("payment_amount_or_checkout_changed", 409)
+            data.update(amount_cop=amount_cop, checkout_revision=checkout_revision)
+        else:
+            data["order_registration_required"] = True
     review, created = _write(storage, business, phone, source_id, key, REVIEW_SOURCE, data)
     if not review:
         raise PaymentReviewError("payment_review_not_saved", 503)
     saved = review["metadata"]["payment_review"]
-    if saved["status"] != decision:
+    if saved["status"] != decision or (checkout_revision and saved.get("checkout_revision") != checkout_revision):
         raise PaymentReviewError("payment_review_already_decided")
     notice = None
     if decision == "verified":
         if created and not queue_notice(business, phone, source_id, "review"):
             _notice(storage, business, phone, source_id, "deferred")
         notice = _latest_notice(storage, phone, source_id)
-    public = {key: saved[key] for key in ("source_message_id", "status", "notice_status") if key in saved}
+    public = {key: saved[key] for key in ("source_message_id", "status", "notice_status", "amount_cop", "checkout_revision") if key in saved}
     if notice:
         public["notice_status"] = notice["metadata"]["payment_review"]["notice_status"]
     return {"business_id": business, "phone_number": phone, "payment_review": public,

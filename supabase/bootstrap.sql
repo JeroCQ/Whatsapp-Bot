@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS public.catalog_assets (
   filename text,
   content_type text CHECK (content_type IN ('application/pdf', 'image/jpeg', 'image/png', 'image/webp')),
   size_bytes bigint CHECK (size_bytes IS NULL OR size_bytes >= 0),
+  portfolio_photo_ids text[] CHECK (cardinality(portfolio_photo_ids) BETWEEN 1 AND 10),
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (business_id, catalog_id)

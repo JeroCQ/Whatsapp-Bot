@@ -46,10 +46,17 @@ def automatic_send_gate(settings, store_factory, phone, payload):
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
     store = store_factory()
+    reservation = (
+        {"actor": "bot", "handoff_request_id": handoff_id, "text": payload.get("text", {}).get("body", "")}
+        if handoff_id else {}
+    )
+    if trace.get("source") == "follow_up" and trace.get("follow_up_action") == "promotion_question":
+        from promotion_permission import QUESTION
+        if payload.get("interactive", {}).get("body", {}).get("text") == QUESTION:
+            reservation["text"] = QUESTION
     result = store.begin_send(
         phone, attempt_id, "auto", expected_version=int(version), request_digest=digest,
-        **({"actor": "bot", "handoff_request_id": handoff_id,
-            "text": payload.get("text", {}).get("body", "")} if handoff_id else {}),
+        **reservation,
     )
     if result.get("status") != "reserved":
         raise ProviderError(

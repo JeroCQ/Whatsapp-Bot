@@ -40,6 +40,11 @@ class BusinessPolicy:
     human_handoff_keywords: tuple[str, ...] = ()
     qualify_purchase_type: bool = False
     wholesale_minimum_cop: int | None = None
+    primary_catalog_id: str = ""
+    storefront: str = ""
+    closed_reply_notice: str = ""
+    photo_portfolio_pdf_fallback: bool = False
+    photo_portfolio_carousel: bool = False
 
 
 @dataclass(frozen=True)
@@ -119,8 +124,17 @@ def load_business_policy(business_id: str, environ: Mapping | None = None) -> Bu
     wholesale_minimum = document.get("wholesale_minimum_cop")
     if wholesale_minimum is not None and (type(wholesale_minimum) is not int or wholesale_minimum < 1):
         raise ValueError("wholesale_minimum_cop must be a positive integer")
+    photo_portfolio_pdf_fallback = document.get("photo_portfolio_pdf_fallback", False)
+    if type(photo_portfolio_pdf_fallback) is not bool:
+        raise ValueError("photo_portfolio_pdf_fallback must be boolean")
+    photo_portfolio_carousel = document.get("photo_portfolio_carousel", False)
+    if type(photo_portfolio_carousel) is not bool:
+        raise ValueError("photo_portfolio_carousel must be boolean")
     return BusinessPolicy(selected_timezone, contact, operating, spacing, self_service,
-                          tuple(word.strip() for word in keywords), qualify_purchase_type, wholesale_minimum)
+                          tuple(word.strip() for word in keywords), qualify_purchase_type, wholesale_minimum,
+                          str(document.get("primary_catalog_id") or ""), str(document.get("storefront") or ""),
+                          str(document.get("closed_reply_notice") or ""), photo_portfolio_pdf_fallback,
+                          photo_portfolio_carousel)
 
 
 def _local(value: datetime, policy: BusinessPolicy) -> datetime:

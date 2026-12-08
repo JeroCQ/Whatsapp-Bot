@@ -154,10 +154,7 @@ def create_source_router(settings, reader_factory):
                 generate = partial(generate_return_analysis, mode=mode)
                 result = analyze_return(supabase, phone, through, generate, after_id, mode=mode)
             return {"business_id": business_id, "phone_number": phone, "result": result}
-        except Exception as error:
-            code = getattr(error, "code", None)
-            logger.warning("return_analysis_failed business=%s error_type=%s code=%s", business_id,
-                           type(error).__name__, code if isinstance(code, str) and re.fullmatch(r"[A-Z0-9]{3,8}", code) else "unknown")
+        except Exception:
             raise HTTPException(503, "Customer analysis unavailable") from None
 
     @router.get("/internal/crm/v1/businesses/{business_id}/source/{table}")

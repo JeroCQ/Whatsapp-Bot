@@ -46,7 +46,7 @@ def find_catalog_recoveries(rows: list[dict], now: datetime | None = None) -> li
         if role == "system" and content.startswith("ERROR enviando archivos:"):
             for file_id in ids:
                 states[(phone, file_id)] = {"failed_at": created_at, "resolved": False}
-        elif role == "system" and content.startswith("Archivos enviados:"):
+        elif role == "system" and content.startswith(("Archivos enviados:", "Enlace de catálogo compartido:")):
             for file_id in ids:
                 if (phone, file_id) in states:
                     states[(phone, file_id)]["resolved"] = True

@@ -1,4 +1,5 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
 import uuid
 
 from supabase import create_client
@@ -46,7 +47,7 @@ def get_catalog_assets(*, raise_on_error=False):
     try:
         return (
             supabase.table("catalog_assets")
-            .select("catalog_id,public_name,description,media_type,filename")
+            .select("*")
             .eq("business_id", config.BUSINESS_ID)
             .order("created_at")
             .execute()
@@ -243,26 +244,114 @@ def save_message_log(phone_number: str, role: str, content: str, *, metadata=Non
         print(f"Error guardando log de mensaje: {e}")
 
 
-def promotion_question_exists(phone_number, provider_id):
+_ACCEPTED_QUESTION_STATUSES = ("accepted", "delivered", "read")
+_PLANNED_QUESTION_STATUSES = ("sending", "unknown", *_ACCEPTED_QUESTION_STATUSES)
+
+
+def _promotion_question_attempt(phone_number, statuses):
     from promotion_permission import QUESTION
 
-    rows = supabase.table("message_logs").select("id").eq("phone_number", phone_number).eq(
-        "role", "asesor").eq("content", QUESTION).eq("metadata->>provider_message_id", provider_id).limit(1).execute()
-    return bool(rows.data)
+    value = '"' + QUESTION.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    return (supabase.table("crm_send_attempts").select("attempt_id").eq("business_id", config.BUSINESS_ID)
+            .eq("phone_number", phone_number).in_("status", statuses).or_(
+                f"request->payload->>text.eq.{value},request->payload->text->>body.eq.{value},"
+                f"request->payload->interactive->body->>text.eq.{value}"))
+
+
+def _promotion_question_log(phone_number):
+    from promotion_permission import QUESTION
+
+    return supabase.table("message_logs").select("id").eq("phone_number", phone_number).eq("content", QUESTION)
+
+
+def promotion_question_exists(phone_number, provider_id, *, at=None, after=None):
+    if not provider_id:
+        return False
+    logged = (_promotion_question_log(phone_number).eq("metadata->>provider_message_id", provider_id)
+              .or_(f"role.eq.asesor,and(role.eq.model,metadata->>business_id.eq.{config.BUSINESS_ID})"))
+    attempted = _promotion_question_attempt(phone_number, _ACCEPTED_QUESTION_STATUSES).eq("provider_message_id", provider_id)
+    if at is not None:
+        latest = (at + timedelta(minutes=1)).isoformat()
+        logged, attempted = logged.lte("created_at", latest), attempted.lte("created_at", latest)
+    if after is not None:
+        since = after.isoformat()
+        logged, attempted = logged.gt("created_at", since), attempted.gt("created_at", since)
+    return bool(logged.limit(1).execute().data or attempted.limit(1).execute().data)
 
 
 def promotion_question_available(phone_number):
-    from promotion_permission import QUESTION
-
-    asked = supabase.table("crm_send_attempts").select("attempt_id").eq("business_id", config.BUSINESS_ID).eq(
-        "phone_number", phone_number).eq("request->payload->>text", QUESTION).in_(
-        "status", ["sending", "unknown", "accepted", "delivered", "read"]).limit(1).execute()
+    asked = _promotion_question_attempt(phone_number, _PLANNED_QUESTION_STATUSES).limit(1).execute()
+    if asked.data:
+        return False
+    sent = (_promotion_question_log(phone_number).eq("role", "model")
+            .eq("metadata->>business_id", config.BUSINESS_ID)
+            .neq("metadata->>provider_message_id", "").limit(1).execute())
+    if sent.data:
+        return False
     answered = supabase.table("message_logs").select("id").eq("phone_number", phone_number).eq(
         "metadata->>source", "promotion_permission").limit(1).execute()
-    return not asked.data and not answered.data
+    return not answered.data
 
 
-def store_promotion_answer(phone_number, inbound_id, received_at, answer, question_id, evidence):
+def _verified_promotion_event(phone_number, row):
+    from black_week import ACTIONS, OFFERS, TANAKA_ACTIONS, VERSION as BLACK_WEEK_VERSION, message_id
+    from promotion_permission import VERSION, choice_from_message
+
+    meta = row["metadata"]
+    status, version = meta["permission_status"], meta["permission_version"]
+    inbound = meta["source_event_id"]
+    question = meta.get("permission_question_id")
+    at = datetime.fromisoformat(meta["received_at"].replace("Z", "+00:00"))
+    if (at.tzinfo is None or not message_id(inbound) or status not in {"granted", "denied", "revoked"}
+            or (question is not None and (not message_id(question) or question == inbound))):
+        raise ValueError("Invalid promotion evidence")
+    if version == BLACK_WEEK_VERSION:
+        choices = TANAKA_ACTIONS if config.BUSINESS_ID == "tanaka" else ACTIONS
+        if ((config.BUSINESS_ID, str(config.WA_PHONE_NUMBER_ID)) not in OFFERS
+                or not question or choices.get(row["content"]) != status):
+            raise ValueError("Unverified campaign permission")
+    elif version == VERSION:
+        evidence = {"type": "text", "text": {"body": row["content"]}, "context": {"id": question}}
+        if (choice_from_message(evidence) != (status, question)
+                or (question and not promotion_question_exists(phone_number, question, at=at))):
+            raise ValueError("Unverified promotion permission")
+    else:
+        raise ValueError("Unknown promotion evidence version")
+    return status, version, question, at
+
+
+def promotion_permission_status(phone_number):
+    """Read verified local webhook evidence for the current business and sender."""
+    from black_week import VERSION as BLACK_WEEK_VERSION
+
+    def latest_event():
+        return (supabase.table("message_logs").select("id,content,metadata").eq("phone_number", phone_number)
+                .eq("role", "system").eq("metadata->>source", "promotion_permission")
+                .eq("metadata->>business_id", config.BUSINESS_ID)
+                .eq("metadata->>channel_id", str(config.WA_PHONE_NUMBER_ID))
+                .order("metadata->>received_at", desc=True).order("id", desc=True).limit(1))
+
+    try:
+        rows = latest_event().execute().data
+        if not rows:
+            return "unknown"
+        status, version, question, at = _verified_promotion_event(phone_number, rows[0])
+        if status != "granted":
+            return status
+
+        # The same stale-grant protection used by the CRM consent projection.
+        previous = latest_event().in_("metadata->>permission_status", ("denied", "revoked")).execute().data
+        if previous:
+            previous_status, _, _, previous_at = _verified_promotion_event(phone_number, previous[0])
+            if (at <= previous_at or version == BLACK_WEEK_VERSION
+                    or (question and not promotion_question_exists(phone_number, question, at=at, after=previous_at))):
+                return previous_status
+        return status
+    except Exception:
+        return "unavailable"
+
+
+def store_promotion_answer(phone_number, inbound_id, received_at, answer, question_id, evidence, *, version=None):
     from promotion_permission import VERSION
 
     # Unlike the best-effort conversational log, a failed consent write must
@@ -273,8 +362,28 @@ def store_promotion_answer(phone_number, inbound_id, received_at, answer, questi
         "metadata": {"business_id": config.BUSINESS_ID, "channel_id": str(config.WA_PHONE_NUMBER_ID),
                      "source": "promotion_permission", "source_event_id": inbound_id,
                      "received_at": received_at.isoformat(), "permission_status": answer,
-                     "permission_question_id": question_id, "permission_version": VERSION},
+                     "permission_question_id": question_id, "permission_version": version or VERSION},
     }, on_conflict="event_key", ignore_duplicates=True).execute()
+
+
+def store_campaign_exposure(phone_number, provider_id, observed_at, evidence, *, sent_at=None):
+    from black_week import CAMPAIGN_SOURCE, VERSION, campaign_summary, message_id
+
+    channel_id = str(config.WA_PHONE_NUMBER_ID)
+    summary = campaign_summary(config.BUSINESS_ID, channel_id)
+    if summary is None or (not message_id(provider_id) and not (provider_id is None and evidence == "reported_send" and sent_at)):
+        raise ValueError("Invalid Black Week sender or message identity")
+    identity = provider_id or "report:" + hashlib.sha256(f"{phone_number}:{sent_at.isoformat()}".encode()).hexdigest()
+    row = {
+        "phone_number": phone_number, "role": "system", "content": summary,
+        "event_key": f"campaign:{VERSION}:{channel_id}:{identity}",
+        "metadata": {"source": CAMPAIGN_SOURCE, "campaign_version": VERSION, "campaign_evidence": evidence,
+                     "business_id": config.BUSINESS_ID, "channel_id": channel_id,
+                     "provider_message_id": provider_id, "observed_at": observed_at.isoformat()},
+    }
+    if sent_at is not None:
+        row["created_at"] = sent_at.isoformat()
+    supabase.table("message_logs").upsert(row, on_conflict="event_key", ignore_duplicates=True).execute()
 
 
 def unanswered_inbound_message_ids(phone_number, current_ids=()):
@@ -329,13 +438,16 @@ def update_follow_up_preferences(phone_number, values):
         supabase.table("conversation_states").update(allowed).eq("phone_number", phone_number).execute()
 
 
-def update_conversation_memory(phone_number: str, customer_data: dict, order_summary: str):
+def update_conversation_memory(phone_number: str, customer_data: dict, order_summary: str, *, control_version=None):
     """Persist checkout facts so they survive context windows and handoffs."""
     try:
-        supabase.table("conversation_states").update({
+        query = supabase.table("conversation_states").update({
             "customer_data": customer_data or {},
             "order_summary": order_summary or None,
-        }).eq("phone_number", phone_number).execute()
+        }).eq("phone_number", phone_number)
+        if type(control_version) is int:
+            query = query.eq("crm_control_version", control_version).eq("crm_control_phase", "ai").eq("is_paused", False)
+        query.execute()
     except Exception as e:
         print(f"[MEMORY WARN] No se pudo guardar memoria estructurada: {e}")
 
