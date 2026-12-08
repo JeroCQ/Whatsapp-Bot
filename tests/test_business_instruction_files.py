@@ -134,6 +134,19 @@ def test_tanaka_instruction_uses_confirmed_product_facts():
     assert "Los combos se consideran disponibles bajo la misma regla del catálogo" in instruction
 
 
+def test_tanaka_preparation_uses_the_brand_guide_for_each_product_group():
+    instructions = normalized_instruction("tanaka")
+    guide = instructions.split("como se preparan?", 1)[1].split("cuanto duran", 1)[0]
+    bakery, arepas, empanadas = (
+        next(line for line in guide.splitlines() if line.strip().startswith(product))
+        for product in ("- pandebonos", "- arepas", "- empanadas")
+    )
+    assert "15 minutos" in bakery and "180200" in bakery
+    assert "sarten tapada a fuego bajo" in arepas and "remite al empaque" in arepas
+    assert "15 minutos a 180" in empanadas and "calientes por dentro" in empanadas
+    assert "yogures, las mermeladas y los postres en la nevera" in guide
+
+
 def test_tanaka_instruction_defines_current_customer_and_shipping_rules():
     instruction = (ROOT / "src/clients/tanaka/system_instruction.txt").read_text(encoding="utf-8")
     assert "Año de nacimiento" in instruction
