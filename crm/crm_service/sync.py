@@ -27,6 +27,7 @@ from crm_service.models import (
 from crm_service.routing import QUEUE_ROUTING_VERSION, project_queue
 from crm_service.notifications import NOTICE_MAX_AGE, notice_snapshot
 from crm_service.payment_reviews import DECISIONS, REVIEW_SOURCES, receipt_metadata_candidate
+from crm_service.order_tasks import ORDER_TASK_KIND, project_order_task
 from crm_service.settings import Business, Settings
 from crm_service.source import SourceFailure
 
@@ -69,9 +70,11 @@ def project_notification_events(source, previous, result, messages, transition, 
                 and row["metadata"].get("source") in REVIEW_SOURCES
                 and isinstance(evidence := row["metadata"].get("payment_review"), dict)
                 and evidence.get("status") in DECISIONS}
+    open_revisions = {task["revision"] for task in result.get("order_tasks", []) if task["status"] == "pending"}
     snapshots = {key: snapshot for key, snapshot in (previous.get("notification_events") or {}).items()
                  if cutoff <= timestamp(snapshot.get("created_at")) and not queue_changed and (
                      str(snapshot.get("message_id")) not in reviewed if snapshot.get("kind") == "payment_review"
+                     else snapshot.get("checkout_revision") in open_revisions if snapshot.get("kind") == ORDER_TASK_KIND
                      else on_hold and not entering)}
 
     pending = []
@@ -107,6 +110,16 @@ def project_notification_events(source, previous, result, messages, transition, 
         snapshots[str(transition)] = snapshot
         result["notification"] = snapshot
         emitted.append((transition, event_time))
+    previous_revisions = {task["revision"] for task in previous.get("order_tasks", [])}
+    if emit:
+        for revision in sorted(open_revisions - previous_revisions):
+            transition += 1
+            event_time = moment + timedelta(microseconds=len(emitted))
+            snapshots[str(transition)] = {"kind": ORDER_TASK_KIND, "checkout_revision": revision,
+                                          "reason": "Orden por registrar", "preview": "El pedido está listo para que el equipo lo registre.",
+                                          "created_at": event_time.isoformat()}
+            result["notification"] = snapshots[str(transition)]
+            emitted.append((transition, event_time))
     if len(snapshots) > _NOTICE_HISTORY_LIMIT:
         # Keep the genuine handoff even when a busy conversation fills its map.
         newest = sorted(snapshots, key=lambda key: (snapshots[key].get("kind") == "handoff", int(key)), reverse=True)
@@ -673,6 +686,14 @@ class Synchronizer:
             source.dirty = False
             count += 1
             previous = row.classification if row else {}
+            checkout_state = {**source.state, "customer_data": {
+                **{key: fact.get("value") for key, fact in facts.items()},
+                **(source.state.get("customer_data") or {}),
+            }}
+            checkout_state["customer_data"].setdefault("Teléfono", source.phone_number)
+            tasks, _ = project_order_task(checkout_state, messages, previous)
+            result["order_tasks"] = tasks
+            result["operational_order_pending"] = any(task["status"] == "pending" for task in tasks)
             if row is None:
                 row = CRMConversation(
                     business_id=business.id, phone_number=source.phone_number, transition=0, version=1

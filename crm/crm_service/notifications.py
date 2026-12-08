@@ -76,7 +76,8 @@ def notice_content(session: Session, event: NotificationEvent, crm: CRMConversat
     kind = snapshot.get("kind", "handoff")
     brand = {"memos": "Memo’s", "briosos": "Briosos", "tanaka": "Tanaka", "velvet": "Velvet"}.get(event.business_id, event.business_id)
     name = compact_text(source.name if source else "", 60) or event.phone_number
-    prefix = {"handoff": "Nuevo caso · ", "transfer": "Caso transferido · ", "payment_review": "Pago por verificar · "}
+    prefix = {"handoff": "Nuevo caso · ", "transfer": "Caso transferido · ", "payment_review": "Pago por verificar · ",
+              "order_registration": "Orden por registrar · "}
     title = prefix.get(kind, "") + brand + " · " + name
     reason = compact_text(snapshot.get("reason") or (source.state.get("handoff_reason") if source else ""), 220)
     reason = reason or "Motivo no informado por el bot"
@@ -187,6 +188,9 @@ def event_snapshot(crm: CRMConversation | None, event: NotificationEvent) -> dic
     if not crm:
         return None
     snapshot = crm.classification.get("notification_events", {}).get(str(event.transition))
+    if snapshot is not None and snapshot.get("kind") == "order_registration":
+        return snapshot if any(task.get("revision") == snapshot.get("checkout_revision") and task.get("status") == "pending"
+                               for task in crm.classification.get("order_tasks", [])) else None
     if snapshot is not None and snapshot.get("kind") == "payment_review":
         return snapshot
     if crm.classification.get("in_human_inbox") is False or crm.classification.get("notification_on_hold") is False:

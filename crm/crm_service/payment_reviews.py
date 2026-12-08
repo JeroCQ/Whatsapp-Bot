@@ -123,6 +123,7 @@ def dispatch_payment_clause():
         receipt.business_id == CRMConversation.business_id, receipt.phone_number == CRMConversation.phone_number,
         *candidate_clause(receipt), decision.message_metadata["source"].as_string() == "payment_review",
         decision.message_metadata["payment_review"]["status"].as_string() == "verified",
+        decision.message_metadata["payment_review"]["checkout_revision"].as_string().is_(None),
         registered_reference(receipt).is_(None),
         or_(decision.message_metadata["payment_review"]["order_registration_required"].as_boolean().is_(True),
             and_(or_(release_at.is_(None), decision.created_at > release_at), ~closed)),
@@ -136,6 +137,8 @@ def payment_reviews(session: Session, keys: list[tuple[str, str]]) -> dict[tuple
     evidence = decision.message_metadata["payment_review"]
     latest = (
         select(evidence["status"].as_string().label("status"), evidence["notice_status"].as_string().label("notice"),
+               evidence["checkout_revision"].as_string().label("checkout_revision"),
+               evidence["amount_cop"].as_integer().label("amount_cop"),
                decision.created_at.label("decision_at"))
         .where(*linked_decision(decision, receipt))
         .order_by(decision.source_id.desc()).limit(1).correlate(receipt).lateral()
@@ -146,6 +149,7 @@ def payment_reviews(session: Session, keys: list[tuple[str, str]]) -> dict[tuple
     ranked = (
         select(*partition, receipt.source_id,
                func.coalesce(latest.c.status, "pending").label("status"), latest.c.notice, order_reference.label("order_reference"),
+               latest.c.checkout_revision, latest.c.amount_cop,
                func.count().filter(pending).over(partition_by=partition).label("pending_count"),
                func.row_number().over(partition_by=partition, order_by=(pending.desc(),
                    and_(latest.c.status == "verified", order_reference.is_(None)).desc().nulls_last(),
@@ -158,6 +162,7 @@ def payment_reviews(session: Session, keys: list[tuple[str, str]]) -> dict[tuple
             "source_message_id": row.source_id, "status": row.status, "pending_count": row.pending_count,
             "notice_status": row.notice if row.notice in NOTICE_STATUSES else None,
             "order_reference": row.order_reference,
+            "checkout_revision": row.checkout_revision, "amount_cop": row.amount_cop,
         }
         for row in session.execute(select(ranked).where(ranked.c.rank == 1))
     }

@@ -47,9 +47,10 @@ def test_receipt_payment_and_order_are_distinct_human_actions(notifications_sett
     with TestClient(app, headers={"Authorization": "Bearer " + token(notifications_settings, profile="operator")}) as client:
         register_path = f"/v1/conversations/{business}/{phone}/payment-reviews/11/order"
         assert client.post(register_path, json={"order_reference": "ORD-105"}).status_code == 409
-        pending = client.get("/v1/inbox?bucket=awaiting_human").json()["items"]
+        assert client.get("/v1/inbox?bucket=awaiting_human").json()["items"] == []
+        pending = client.get("/v1/inbox?bucket=pending").json()["items"]
         assert pending[0]["payment_review"]["status"] == "pending"
-        assert pending[0]["bucket"] == "awaiting_human" and pending[0]["in_human_inbox"] is True
+        assert pending[0]["bucket"] == "ai_active" and pending[0]["in_human_inbox"] is False
         assert client.get("/v1/inbox?bucket=ai_active").json()["items"][0]["bucket"] == "ai_active"
         assert client.get("/v1/notifications").json()["items"][0]["kind"] == "payment_review"
         assert dispatch(notifications_settings, sessions, lambda _, payload, __: sent.append(payload) or 201) == 1
@@ -60,14 +61,14 @@ def test_receipt_payment_and_order_are_distinct_human_actions(notifications_sett
                                       message_metadata={"source": "payment_review", "payment_review": {
                                           "source_message_id": 11, "status": "verified", "order_registration_required": requires_registration,
                                       }}))
-        verified = client.get("/v1/inbox?bucket=awaiting_human").json()["items"]
+        verified = client.get("/v1/inbox?bucket=pending").json()["items"]
         assert verified[0]["payment_review"]["dispatch_pending"] is True
         assert client.get("/v1/notifications").json()["items"] == []
         with sessions.begin() as session:
             case = session.get(CRMConversation, row_key)
             case.classification = {**case.classification, "inbox_release": {"at": now().isoformat()}}
             assert session.get(SourceConversation, row_key).state == state
-        released = client.get("/v1/inbox?bucket=awaiting_human").json()["items"]
+        released = client.get("/v1/inbox?bucket=pending").json()["items"]
         assert bool(released) is requires_registration
         if requires_registration:
             first = client.post(register_path, json={"order_reference": "ORD-105"})
@@ -75,5 +76,5 @@ def test_receipt_payment_and_order_are_distinct_human_actions(notifications_sett
             assert first.status_code == second.status_code == 200
             assert first.json() == second.json() == {"source_message_id": 11, "order_reference": "ORD-105"}
             assert client.post(register_path, json={"order_reference": "ORD-106"}).status_code == 409
-            assert client.get("/v1/inbox?bucket=awaiting_human").json()["items"] == []
+            assert client.get("/v1/inbox?bucket=pending").json()["items"] == []
     app.state.engine.dispose()
