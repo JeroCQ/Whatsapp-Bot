@@ -128,10 +128,14 @@ class BotGateway:
             self._request("GET", self._conversation_path(phone) + "/control"), phone
         )
 
-    def payment_review(self, phone: str, source_message_id: int, decision: str, actor: str) -> dict[str, Any]:
+    def payment_review(self, phone: str, source_message_id: int, decision: str, actor: str, *,
+                       amount_cop: int | None = None, checkout_revision: str | None = None) -> dict[str, Any]:
+        body = {"decision": decision, "actor": actor}
+        if amount_cop is not None and checkout_revision is not None:
+            body.update(amount_cop=amount_cop, checkout_revision=checkout_revision)
         return self._request(
             "POST", f"{self._conversation_path(phone)}/payment-reviews/{source_message_id}",
-            body={"decision": decision, "actor": actor},
+            body=body,
         )
 
     def media_capabilities(self) -> dict[str, Any]:

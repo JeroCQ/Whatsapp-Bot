@@ -58,6 +58,7 @@ from crm_service.models import (
 )
 from crm_service.notifications import endpoint_allowed, endpoint_hash, preference, push_config, notice_content, notification_allowed, receipt_valid
 from crm_service.order_context import project_current_order
+from crm_service.order_tasks import checkout_quote, close_registered_order, register_ready_order
 from crm_service.payment_reviews import (
     BIGINT_MAX,
     candidate as payment_candidate,
@@ -70,6 +71,7 @@ from crm_service.payment_reviews import (
 from crm_service.routing import attention_queue_expression, authorize_case, queue_clause
 from crm_service.schemas import (
     Bucket,
+    CloseOrderInput,
     ControlInput,
     CRMUpdate,
     HistoricalDismissInput,
@@ -250,10 +252,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 priority_reason="human_waiting_customer",
                 attention_since=None,
             )
-        if human_attention_list and (classification.get("bucket") != "awaiting_human" or classification.get("in_human_inbox") is False):
-            classification.update(bucket="awaiting_human", in_human_inbox=True)
-            if payment_review and payment_review.get("status") == "verified":
-                payment_review = {**payment_review, "dispatch_pending": True}
+        quote = checkout_quote(source.state)
+        if payment_review and payment_review.get("status") == "verified" and not payment_review.get("checkout_revision"):
+            payment_review = {**payment_review, "dispatch_pending": not bool(payment_review.get("order_reference"))}
         since = classification.get("attention_since")
         classification["waiting_seconds"] = (
             max(0, int((now() - timestamp(since)).total_seconds())) if since else 0
@@ -281,6 +282,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "unread_incoming_count": unread,
             "last_incoming_message_id": latest_incoming,
             "payment_review": payment_review,
+            "checkout_quote": {key: quote[key] for key in ("revision", "total_cop") if key in quote} if quote else None,
             "chatwoot_url": settings.businesses[source.business_id].deep_link(
                 source.state.get("chatwoot_conversation_id")
             ),
@@ -440,13 +442,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Use the same tenant and queue checks as the conversation, with no pool
         # connection or control lock held while the bot records the decision.
         with sessions() as session:
-            conversation(session, principal, business_id, phone_number)
+            source, crm = conversation(session, principal, business_id, phone_number)
+            if crm.assigned_to and not principal.is_admin and not principal.owns(crm.assigned_to):
+                raise HTTPException(403, "conversation_owned_by_another_actor")
             receipt = session.get(SourceMessage, (business_id, source_message_id))
             if receipt is None or receipt.phone_number != phone_number or not payment_candidate(receipt):
                 raise HTTPException(404, "payment_review_receipt_not_found")
+            quote = checkout_quote(source.state)
+            if body.decision == "verified" and quote and quote.get("method") != "cash" and body.amount_cop != quote["total_cop"]:
+                raise HTTPException(409, "payment_amount_does_not_match_order")
         gateway = bot_gateway(principal, business_id)
         try:
-            result = gateway.payment_review(phone_number, source_message_id, body.decision, principal.profile)
+            amount = {"amount_cop": body.amount_cop, "checkout_revision": quote["revision"]} if (
+                body.decision == "verified" and quote and quote.get("method") != "cash") else {}
+            result = gateway.payment_review(phone_number, source_message_id, body.decision, principal.profile, **amount)
         except BotGatewayError as error:
             if error.ambiguous:
                 raise HTTPException(503, "payment_review_outcome_unknown") from None
@@ -459,7 +468,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 review = project_confirmed_review(session, business_id, phone_number, source_message_id,
                                                   body.decision, result)
                 audit(session, principal, business_id, phone_number, "crm.payment_review",
-                      {"source_message_id": source_message_id, "status": body.decision})
+                      {"source_message_id": source_message_id, "status": body.decision, **amount})
         except ValueError:
             raise HTTPException(502, "payment_review_bot_response_invalid") from None
         return {"payment_review": review}
@@ -477,6 +486,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                           principal.profile, body.order_reference)
         except ValueError as error:
             raise HTTPException(404 if str(error) == "payment_review_receipt_not_found" else 409, str(error)) from None
+
+    @app.post("/v1/conversations/{business_id}/{phone_number}/checkout-orders/{revision}")
+    def record_checkout_order(business_id: str, phone_number: str, revision: str,
+                              body: PaymentOrderInput, principal: Auth, session: DB) -> dict[str, Any]:
+        _, crm = conversation(session, principal, business_id, phone_number)
+        crm = session.get(CRMConversation, (business_id, phone_number), with_for_update=True, populate_existing=True)
+        if crm.assigned_to and not principal.is_admin and not principal.owns(crm.assigned_to):
+            raise HTTPException(403, "conversation_owned_by_another_actor")
+        try:
+            return register_ready_order(session, crm, principal.profile, revision, body.order_reference)
+        except ValueError as error:
+            raise HTTPException(404 if str(error) == "order_registration_not_found" else 409, str(error)) from None
+
+    @app.post("/v1/conversations/{business_id}/{phone_number}/checkout-orders/{revision}/close")
+    def close_checkout_order(business_id: str, phone_number: str, revision: str,
+                             body: CloseOrderInput, principal: Auth, session: DB) -> dict[str, Any]:
+        conversation(session, principal, business_id, phone_number)
+        crm = session.get(CRMConversation, (business_id, phone_number), with_for_update=True, populate_existing=True)
+        if crm.assigned_to and not principal.is_admin and not principal.owns(crm.assigned_to):
+            raise HTTPException(403, "conversation_owned_by_another_actor")
+        try:
+            return close_registered_order(session, crm, principal.profile, revision, body.outcome)
+        except ValueError as error:
+            raise HTTPException(404 if str(error) == "order_registration_not_found" else 409, str(error)) from None
 
     def media_gateway(principal: Actor, business_id: str, phone: str) -> BotGateway:
         principal.authorize(business_id)
@@ -756,17 +789,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if attention_queue is not None:
             query = query.where(attention_queue_expression() == attention_queue)
-        if payment_pending:
-            query = query.where(pending_payment_clause())
+        if payment_pending or bucket == "pending":
+            query = query.where(or_(pending_payment_clause(), dispatch_payment_clause(),
+                                    CRMConversation.classification["operational_order_pending"].as_boolean().is_(True)))
         human_attention_list = bucket in {"awaiting_human", "human_active"}
         if human_attention_list:
-            query = query.where(or_(
-                and_(CRMConversation.bucket.in_(["awaiting_human", "human_active"]),
-                     CRMConversation.classification["in_human_inbox"].as_boolean().is_distinct_from(False)),
-                pending_payment_clause(),
-                dispatch_payment_clause(),
-            ))
-        elif bucket != "all":
+            query = query.where(CRMConversation.bucket.in_(["awaiting_human", "human_active"]),
+                                CRMConversation.classification["in_human_inbox"].as_boolean().is_distinct_from(False))
+        elif bucket not in {"all", "pending"}:
             query = query.where(CRMConversation.bucket == bucket)
         activity = func.coalesce(
             select(SourceMessage.created_at)
@@ -1206,7 +1236,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ))
             .where(queue_clause(principal), or_(
                 CRMConversation.classification["in_human_inbox"].as_boolean().is_distinct_from(False),
-                snapshot_kind == "payment_review",
+                snapshot_kind.in_(["payment_review", "order_registration"]),
             ))
             .where(NotificationEvent.created_at >= timestamp(agent.preferences.get("_crm_operator", {}).get("since") if agent else None))
             .order_by(NotificationEvent.created_at.desc(), NotificationEvent.id)

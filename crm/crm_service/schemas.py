@@ -76,10 +76,15 @@ class HistoricalDismissInput(Input):
 
 class PaymentReviewInput(Input):
     decision: Literal["verified", "dismissed"]
+    amount_cop: int | None = Field(default=None, strict=True, gt=0, le=2_000_000_000)
 
 
 class PaymentOrderInput(Input):
     order_reference: str = Field(min_length=1, max_length=100)
+
+
+class CloseOrderInput(Input):
+    outcome: Literal["dispatched", "delivered", "picked_up", "cancelled"]
 
 
 class TransferInput(ControlInput):
@@ -130,5 +135,5 @@ class PreferencesInput(Input):
     web_push: bool = True
 
 
-Bucket = Literal["awaiting_human", "human_active", "ai_active", "closed", "all"]
+Bucket = Literal["awaiting_human", "human_active", "ai_active", "closed", "pending", "all"]
 
