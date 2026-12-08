@@ -106,7 +106,8 @@ _REGION = r"jamundi|palmira|cerrito|buga|amaime|yumbo"
 _CITY = re.compile(rf"\b(?:cali|{_REGION})\b")
 _CITY_LABEL = {"cali": "Cali", "jamundi": "Jamundí", "palmira": "Palmira", "cerrito": "El Cerrito",
                "buga": "Buga", "amaime": "Amaime", "yumbo": "Yumbo"}
-_PICKUP = re.compile(r"\b(?:recojo|retiro|paso\s+(?:a\s+recoger|por\s+el\s+pedido)|(?:para|prefiero|voy\s+a)\s+(?:recoger|recogida|retirar)|recogida\s+en\s+bodega)\b")
+_PICKUP = re.compile(r"\b(?:recojo|retiro|paso\s+(?:a\s+recoger|por\s+el\s+pedido)|(?:para|prefiero|voy\s+a)\s+"
+                     r"(?:recoger|recogida|retirar)|recogida\s+en\s+bodega)\b|^recogida[.!]?$", re.M)
 _DELIVERY = re.compile(rf"\b(?:domicilio|envio|entrega|envi\w*|mand\w*|para\s+(?:cali|{_REGION}))\b")
 _WHOLESALE_QUERY = re.compile(r"\b(?:al\s+por\s+mayor|mayorista\w*|por\s+mayor)\b")
 _RETAIL_QUERY = re.compile(r"\b(?:al\s+detal|al\s+detalle|menudeo)\b")
@@ -231,9 +232,16 @@ def quote_memos(text, *, historical_customer_text="", minimum_cop=300000) -> Mem
         return None
     historical = _normal(historical_customer_text)
     cart = current
-    if not _PRODUCT_RE.search(current) and (_TOTAL.search(current) or _PICKUP.search(current) or _DELIVERY.search(current)):
+    bare_reply = current.strip(" .,!¡¿?")
+    city_reply = _CITY.fullmatch(bare_reply.removeprefix("en "))
+    count_reply = re.fullmatch(rf"(?:serian\s+)?(?P<quantity>{_QUANTITY})", bare_reply)
+    if not _PRODUCT_RE.search(current) and (
+        _TOTAL.search(current) or _PICKUP.search(current) or _DELIVERY.search(current) or city_reply or count_reply
+    ):
         if historical and not (_CHANGED.search(current) or _HUMAN.search(historical) or _AMBIGUOUS.search(historical)):
             cart = historical
+            if count_reply and count_reply["quantity"] not in re.findall(_QUANTITY, historical):
+                cart = f"{historical}\n{count_reply['quantity']}"
     products = tuple(_product(match[0]) for match in _PRODUCT_RE.finditer(cart))
     if not products:
         return None

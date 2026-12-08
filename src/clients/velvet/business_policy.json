@@ -2,7 +2,8 @@
   "schema_version": 1,
   "timezone": "America/Bogota",
   "contact_hours": {"days": [0, 1, 2, 3, 4, 5], "start": "08:00", "end": "18:00"},
-  "operating_hours": {"days": [0, 1, 2, 3, 4, 5], "start": "09:00", "end": "18:00"},
+  "operating_hours": {"days": [0, 1, 2, 3, 4, 5], "start": "09:00", "end": "17:30"},
   "follow_up_min_spacing_seconds": 900,
-  "standard_wholesale_self_service": true
+  "standard_wholesale_self_service": true,
+  "closed_reply_notice": "El equipo atiende de lunes a sábado, de 9:00 a. m. a 5:30 p. m. Puedo ir adelantando tu consulta por aquí."
 }

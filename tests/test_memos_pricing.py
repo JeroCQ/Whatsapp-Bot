@@ -21,6 +21,11 @@ def test_approved_memos_rates_and_fulfillment_gate():
     assert not regional.payable and "Yango" in regional.reply
     regional_free = quote_memos("Quiero 20 kilos de costeño a domicilio en Yumbo")
     assert regional_free.delivery == "free" and regional_free.total_cop == 420000
+    city_reply = quote_memos("Yumbo", historical_customer_text="Quiero 20 kilos de costeño a domicilio")
+    assert city_reply.destination == "Yumbo" and city_reply.total_cop == 420000
+    count_reply = quote_memos("Serían 2 bloques", historical_customer_text="Quiero doble crema")
+    assert count_reply.subtotal_cop == 102000 and not count_reply.payable
+    assert quote_memos("2 kilos", historical_customer_text="Quiero 12 kilos de costeño") is None
 
     pickup = quote_memos("Lo recojo en bodega", historical_customer_text="Quiero 2.500 g de mozzarella tajado")
     assert pickup.payable and pickup.total_cop == 59000
