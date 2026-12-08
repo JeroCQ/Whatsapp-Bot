@@ -35,6 +35,7 @@ from crm_service.media import (
     BodyLimitMiddleware,
     attachment_id,
     range_headers,
+    safe_attachment,
     upload_parameters,
 )
 from crm_service.media import (
@@ -433,6 +434,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return execute_bot_command(
             business_id, phone_number, "messages", body.model_dump(exclude_none=True), principal
         )
+
+    @app.get("/v1/conversations/{business_id}/{phone_number}/payment-reviews/{source_message_id}/receipt")
+    def receipt_attachment(
+        business_id: str, phone_number: str, source_message_id: Annotated[int, Path(ge=1, le=BIGINT_MAX)],
+        principal: Auth, session: DB,
+    ) -> dict[str, Any]:
+        conversation(session, principal, business_id, phone_number)
+        if settings.media_allowed(business_id):
+            receipt = session.get(SourceMessage, (business_id, source_message_id))
+            if receipt is not None and receipt.phone_number == phone_number and payment_candidate(receipt):
+                for asset in receipt.message_metadata["attachments"]:
+                    if not isinstance(asset, dict) or asset.get("kind") != "image" or asset.get("availability") != "ready":
+                        continue
+                    try:
+                        id_value = attachment_id(str(asset.get("id") or ""))
+                        return {"attachment": safe_attachment(asset, business_id, phone_number, id_value)}
+                    except (HTTPException, ValueError):
+                        continue
+        raise HTTPException(404, "payment_review_receipt_not_found")
 
     @app.post("/v1/conversations/{business_id}/{phone_number}/payment-reviews/{source_message_id}")
     def decide_payment_review(
