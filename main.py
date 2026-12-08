@@ -310,7 +310,7 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
                              stage: str = "LEGACY", attempt: int = 1,
                              scheduled_at: str = "", meta_window_expires_at: str = "", *,
                              business_id=None, phone_number_id=None, reference_at=None, source_event_id="", preflight_retry=0,
-                             crm_control_version=None, contextual_close=False):
+                             crm_control_version=None, contextual_close=False, payment_quote_id=None):
     """Legacy positional jobs remain loadable; every send uses the current guard."""
     if (business_id is not None and business_id != config.BUSINESS_ID) or (phone_number_id is not None and str(phone_number_id) != str(config.WA_PHONE_NUMBER_ID)):
         return {"status": "wrong_deployment"}
@@ -357,10 +357,11 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
         reference = parse_timestamp(reference_at) or (expiry - timedelta(hours=24) if expiry else None)
         reference_verified = bool(reference_at)
         close_deadline = None
-        tanaka_discovery = config.BUSINESS_ID == "tanaka" and stage in {"CATALOG_SENT", "FIRST_RESPONSE"}
+        from commercial_intents import COMMERCIAL_FOLLOW_UP_STAGES
+        commercial_follow_up = stage in COMMERCIAL_FOLLOW_UP_STAGES
         if contextual_close and (config.BUSINESS_ID != "tanaka" or not uses_crm(config)):
             return event("commercial_close_missing_verified_context")
-        if contextual_close or tanaka_discovery:
+        if contextual_close or commercial_follow_up:
             if not reference_verified or not reference:
                 return event("commercial_close_missing_verified_context")
             close_deadline = reference + timedelta(minutes=TANAKA_COMMERCIAL_WINDOW_MINUTES)
@@ -390,6 +391,7 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
                        target.isoformat(), meta_window_expires_at, business_id=config.BUSINESS_ID,
                        phone_number_id=config.WA_PHONE_NUMBER_ID, reference_at=reference.isoformat() if reference_verified else None,
                        source_event_id=source_event_id, preflight_retry=preflight_retry + int(preflight_failure),
+                       payment_quote_id=payment_quote_id,
                        **({"crm_control_version": crm_control_version} if uses_crm(config) else {}),
                        job_id=f"follow-up-resume-{config.BUSINESS_ID}-{token}-{attempt}-{int(target.timestamp())}")
             return event(reason, "queued", "FOLLOW_UP_REPROGRAMMED")
@@ -411,6 +413,23 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
             if not_before and not_before > now:
                 return requeue(not_before, "agreed_customer_date")
             logs = get_message_logs(phone_number, limit=50)
+            if stage == "PAYMENT_PENDING":
+                checkout = (state.get("customer_data") or {}).get("_chatty_checkout") or {}
+                if not payment_quote_id or checkout.get("revision") != payment_quote_id or not any(
+                    row.get("role") == "model"
+                    and (metadata := row.get("metadata") or {}).get("source_event_id") == source_event_id
+                    and metadata.get("provider_message_id")
+                    and (metadata.get("payment_readiness") or {}).get("quote_id") == payment_quote_id
+                    for row in logs
+                ):
+                    return event("verified_payment_instructions_not_delivered")
+            if any(
+                (row.get("metadata") or {}).get("payment_review_required") is True
+                and (receipt_at := parse_timestamp(row.get("created_at"))) is not None
+                and reference is not None and receipt_at >= reference
+                for row in logs
+            ):
+                return event("receipt_requires_human_review")
             latest_user = next((row for row in reversed(logs) if row.get("role") == "user"), None)
             if not reference_at:
                 # Old producers could anchor expiry to dequeue time. An expiry
@@ -532,7 +551,7 @@ def schedule_follow_up(phone_number: str, message: str, delay_minutes: int):
 
 
 def schedule_follow_up_sequence(phone_number: str, plan, *, customer_message_received_at=None, agreed_not_before=None):
-    """Replace the prior sequence and enqueue at most three durable attempts."""
+    """Replace the prior sequence and enqueue dated attempts in the original window."""
     if plan is None:
         return
     if not follow_ups_enabled():
@@ -559,9 +578,10 @@ def schedule_follow_up_sequence(phone_number: str, plan, *, customer_message_rec
             return
         expiry = window_start + timedelta(hours=24)
         close_attempt = getattr(plan, "contextual_close_attempt", 0)
+        from commercial_intents import COMMERCIAL_FOLLOW_UP_STAGES
         scheduling_deadline = (
             min(expiry, window_start + timedelta(minutes=TANAKA_COMMERCIAL_WINDOW_MINUTES))
-            if close_attempt else expiry
+            if plan.stage in COMMERCIAL_FOLLOW_UP_STAGES else expiry
         )
         eligible = resolve_follow_up_schedule(plan, window_start, scheduling_deadline, business_id=config.BUSINESS_ID,
                                               agreed_not_before=agreed_not_before, now=now)
@@ -581,6 +601,7 @@ def schedule_follow_up_sequence(phone_number: str, plan, *, customer_message_rec
                 expiry.isoformat(), business_id=config.BUSINESS_ID, phone_number_id=config.WA_PHONE_NUMBER_ID,
                 reference_at=window_start.isoformat(), source_event_id=current_trace().get("source_event_id", ""),
                 **({"contextual_close": True} if contextual_close else {}),
+                **({"payment_quote_id": plan.payment_quote_id} if getattr(plan, "payment_quote_id", None) else {}),
                 **control_kwargs,
                 job_id=f"follow-up-{config.BUSINESS_ID}-{phone_number}-{plan.stage}-{attempt}-{token}",
             )
@@ -1644,6 +1665,11 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
             from payment_reviews import parallel_payment_review_enabled
             photo = classify_photo(supabase, archive, sender_phone, current_trace().get("source_event_id"),
                                    attachment, message_body)
+            checkout = (state_record.get("customer_data") or {}).get("_chatty_checkout") or {}
+            if (photo.get("kind") in {"needs_review", "unavailable"} and attachment
+                    and attachment.get("availability") == "ready" and checkout.get("accepted") is True
+                    and checkout.get("method") in {"transfer", "bold", "bancolombia", "nequi", "daviplata", "link"}):
+                photo = {"kind": "possible_receipt", "basis": "payment_checkout_requires_review"}
             metadata["photo_triage"] = photo
             if photo.get("kind") == "possible_receipt" and parallel_payment_review_enabled(config):
                 metadata["payment_review_required"] = True
@@ -1860,10 +1886,15 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
         if ((ai_turn.send_files_before_response or use_carousel) and ai_turn.requested_files
                 and not delivered_files and ai_turn.response):
             ai_turn.response = without_unsent_file_claims(ai_turn.response)
+        accepted_payment = None
         if ai_turn.response:
             quality = getattr(ai_turn, "reply_quality", ())
             send_whatsapp_message(sender_phone, ai_turn.response)
-            with message_trace(**({"reply_quality_v1": list(quality)} if quality else {})):
+            accepted_payment = getattr(ai_turn, "payment_readiness", None) if current_trace().get("provider_message_id") else None
+            sent_metadata = {"reply_quality_v1": list(quality)} if quality else {}
+            if accepted_payment:
+                sent_metadata["payment_readiness"] = accepted_payment
+            with message_trace(**sent_metadata):
                 save_message_log(sender_phone, "model", ai_turn.response)
             primary_delivered = True
         if not use_carousel and not ai_turn.send_files_before_response:
@@ -1932,7 +1963,8 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
                 not_before = None
             plan = follow_up_plan(ai_turn.response, delivered_files, ai_turn.follow_up_message,
                                   customer_message=message_body, state=new_state, handoff_requested=getattr(ai_turn, "handoff_requested", False),
-                                  not_before=not_before, business_id=config.BUSINESS_ID)
+                                  not_before=not_before, business_id=config.BUSINESS_ID,
+                                  payment_quote_id=accepted_payment.get("quote_id") if accepted_payment else None)
             if plan is None:
                 operational_event("FOLLOW_UP_SKIPPED", phone=sender_phone, stage="DECISION",
                                   reason=follow_up_suppression_reason(message_body, state=new_state,

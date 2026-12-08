@@ -39,13 +39,13 @@ def test_maquila_and_distributor_each_emit_one_catalog_and_one_handoff_reason():
         assert files == ["catalogo_distibuidores"]
 
 
-def test_catalog_stage_replaces_first_response_and_has_three_attempts():
+def test_catalog_stage_replaces_first_response_and_has_two_distinct_attempts():
     first = follow_up_plan("Hola, ¿qué buscas?", [])
     catalog = follow_up_plan("Te comparto opciones", ["catalogo_distibuidores"])
     assert first.stage == "FIRST_RESPONSE"
-    assert first.delays_minutes == (10, 90, -1)
+    assert first.delays_minutes == (120, 235)
     assert catalog.stage == "CATALOG_SENT"
-    assert catalog.delays_minutes == (15, 120, -1)
+    assert catalog.delays_minutes == (120, 235)
     assert all("catálogo" not in message.lower() or "viste" in message.lower() for message in catalog.messages)
 
 
@@ -63,15 +63,15 @@ def test_catalog_follow_up_keeps_each_business_custom_message(catalog_id, custom
     plan = follow_up_plan("Te comparto las opciones", [catalog_id], f"  {custom_message}\n")
 
     assert plan.stage == "CATALOG_SENT"
-    assert plan.delays_minutes == (15, 120, -1)
-    assert plan.messages == (custom_message,) * 3
+    assert plan.delays_minutes == (120, 235)
+    assert plan.messages[0] == custom_message and plan.messages[1] != custom_message
 
 
 @pytest.mark.parametrize("model_message", [None])
 def test_catalog_follow_up_without_custom_text_uses_business_neutral_fallback(model_message):
     plan = follow_up_plan("Te comparto las opciones", ["catalogo_acme"], model_message)
 
-    assert plan.messages == (DEFAULT_CATALOG_FOLLOW_UP_MESSAGE,) * 3
+    assert plan.messages[0] == DEFAULT_CATALOG_FOLLOW_UP_MESSAGE
     assert "panadería" not in DEFAULT_CATALOG_FOLLOW_UP_MESSAGE.lower()
     assert "postres" not in DEFAULT_CATALOG_FOLLOW_UP_MESSAGE.lower()
     assert "precio" not in DEFAULT_CATALOG_FOLLOW_UP_MESSAGE.lower()
@@ -82,7 +82,7 @@ def test_follow_up_normalization_preserves_legitimate_custom_bakery_context():
 
     assert normalize_follow_up_message(custom_message) == custom_message
     plan = follow_up_plan("Te comparto nuestros quesos", ["catalogo_memos"], custom_message)
-    assert plan.messages == (custom_message,) * 3
+    assert plan.messages[0] == custom_message
 
 
 def test_catalog_follow_up_replaces_exact_obsolete_model_text():
@@ -92,17 +92,19 @@ def test_catalog_follow_up_replaces_exact_obsolete_model_text():
     )
     plan = follow_up_plan("Te comparto las opciones", ["catalogo_memos"], obsolete_message)
 
-    assert plan.messages == (DEFAULT_CATALOG_FOLLOW_UP_MESSAGE,) * 3
+    assert plan.messages[0] == DEFAULT_CATALOG_FOLLOW_UP_MESSAGE
 
 
-def test_incomplete_and_payment_stages_use_aggressive_cadences_and_context():
+def test_payment_stage_requires_accepted_instructions_and_an_order_reference():
     incomplete = follow_up_plan("¿En qué barrio estás?", [], "Solo me falta tu barrio. ¿Dónde te encuentras?")
     payment = follow_up_plan("Tu total es $32.000. ¿Cómo deseas pagar?", [])
+    ready = follow_up_plan("Puedes transferir con los datos enviados.", [], payment_quote_id="test-quote")
     assert incomplete.stage == "INCOMPLETE_INTENT"
-    assert incomplete.delays_minutes == (10, 45, 180)
+    assert incomplete.delays_minutes == (120, 235)
     assert incomplete.messages[0] == "Solo me falta tu barrio. ¿Dónde te encuentras?"
-    assert payment.stage == "PAYMENT_PENDING"
-    assert payment.delays_minutes == (8, 30, 120)
+    assert payment.stage != "PAYMENT_PENDING"
+    assert ready.stage == "PAYMENT_PENDING" and ready.payment_quote_id == "test-quote"
+    assert ready.delays_minutes == (120, 235)
 
 
 def test_tanaka_reminder_is_due_after_two_hours_and_limits_checkout_repeats():
@@ -115,10 +117,10 @@ def test_tanaka_reminder_is_due_after_two_hours_and_limits_checkout_repeats():
     assert follow_up_delivery_text(first, business_id="tanaka", stage=plan.stage, attempt=4) == ""
     assert follow_up_delivery_text(first, business_id="velvet", stage=plan.stage, attempt=2) == first
     incomplete = follow_up_plan("¿Me confirmas el barrio?", [], first, business_id="tanaka")
-    payment = follow_up_plan("Tu total es $32.000. ¿Cómo deseas pagar?", ["catalogo_tanaka"], business_id="tanaka")
-    assert incomplete.stage == "INCOMPLETE_INTENT" and incomplete.delays_minutes == (120,)
-    assert payment.stage == "PAYMENT_PENDING" and payment.delays_minutes == (120,)
-    assert follow_up_delivery_text(first, business_id="tanaka", stage=payment.stage, attempt=2) == ""
+    payment = follow_up_plan("Puedes transferir con los datos enviados.", [], business_id="tanaka", payment_quote_id="test-quote")
+    assert incomplete.stage == "INCOMPLETE_INTENT" and incomplete.delays_minutes == (120, 235)
+    assert payment.stage == "PAYMENT_PENDING" and payment.delays_minutes == (120, 235)
+    assert follow_up_delivery_text(payment.messages[1], business_id="tanaka", stage=payment.stage, attempt=2) == payment.messages[1]
     assert follow_up_plan("Te comparto el catálogo", ["catalogo_tanaka"], "", business_id="tanaka") is None
 
 
@@ -136,7 +138,7 @@ def test_portfolio_reminder_and_contextual_close_stay_inside_four_hours():
 
 def test_tanaka_opening_reminds_once_and_a_yes_needs_the_portfolio_offer():
     plan = follow_up_plan(TANAKA_PRODUCTS_OFFER, [], business_id="tanaka")
-    assert plan.delays_minutes == (120,) and plan.messages == (TANAKA_PORTFOLIO_REMINDER,)
+    assert plan.delays_minutes == (120, 235) and plan.messages[0] == TANAKA_PORTFOLIO_REMINDER
     offer = {"role": "model", "content": TANAKA_PRODUCTS_OFFER}
     assert tanaka_portfolio_answer("Sí, porfa", [offer]) is True
     assert tanaka_portfolio_answer("No, gracias", [offer]) is False

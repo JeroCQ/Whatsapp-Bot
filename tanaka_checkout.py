@@ -422,14 +422,17 @@ def checkout_snapshot_was_changed(snapshot, instruction, *, history=(), current_
     except ValidationError:
         return snapshot is not None
     rates = _delivery_rates(instruction)
+    product_words = {_normalize(name).split()[0].rstrip(":") for name in _retail_tariff(instruction)}
 
     def changes_order(content):
         text = _normalize(str(content or "")).strip(" ¿?¡!.,")
         zone = _find_delivery_zone(text, rates)
+        selection = _SELECTION.search(text)
+        selects_items = bool(selection and (not selection[0].startswith("envia") or product_words.intersection(re.findall(r"\w+", text))))
         return (zone is None or bool(zone and zone != value.destination)
                 or bool(value.destination == "Recogida" and _DELIVERY_ONLY.fullmatch(text))
                 or bool(_CHECKOUT_EDIT.search(text) or _NOT_SELECTED.search(text) or _CHECKOUT_TERMINAL.search(text))
-                or bool(_SELECTION.search(text) and not (_is_benign_order_question(text) or _CHECKOUT_INFORMATION.search(text))))
+                or bool(selects_items and not (_is_benign_order_question(text) or _CHECKOUT_INFORMATION.search(text))))
 
     active = active_order_history(history)
     if len(active) < len(history) and any(row.get("id") == value.anchor_id for row in history[:len(history) - len(active)]):
@@ -442,9 +445,7 @@ def checkout_snapshot_was_changed(snapshot, instruction, *, history=(), current_
             return True
         if role == "asesor" and meta.get("delivery_status") in {"accepted", "sent", "delivered", "read"} and changes_order(row.get("content")):
             return True
-        review = meta.get("payment_review")
-        if meta.get("source") == "crm_reset" or (meta.get("source") in {"payment_review", "payment_review_notice"}
-                                                   and isinstance(review, dict) and review.get("status") == "verified"):
+        if meta.get("source") == "crm_reset":
             return True
     # Avoid reinterpreting the anchor's own selection as a new change on mint.
     latest = _last_inbound(active)
@@ -452,7 +453,7 @@ def checkout_snapshot_was_changed(snapshot, instruction, *, history=(), current_
                 and changes_order(current_text))
 
 
-def _usable_checkout_snapshot(snapshot, instruction, now, history, current_text):
+def _usable_checkout_snapshot(snapshot, instruction, now, history, current_text, *, cart_unchanged=False):
     try:
         value = _CheckoutSnapshot.model_validate(snapshot)
     except ValidationError:
@@ -466,6 +467,8 @@ def _usable_checkout_snapshot(snapshot, instruction, now, history, current_text)
                             and parse_timestamp(row.get("created_at")) == at), None)
     if anchor_position is None:
         return None
+    if cart_unchanged and checkout_snapshot_was_changed(snapshot, instruction, history=history, current_text=current_text):
+        return None
     latest = _last_inbound(active_history)
     if current_text is not None and _normalize(str(latest.get("content") or "")) != _normalize(current_text):
         return None
@@ -478,7 +481,8 @@ def _usable_checkout_snapshot(snapshot, instruction, now, history, current_text)
             ack = _CHECKOUT_ACK.fullmatch(text)
             row_at = parse_timestamp(row.get("created_at"))
             if (type(row.get("id")) is not int or row["id"] <= value.anchor_id or not row_at or not at <= row_at <= now
-                    or not (ack or asks_order_total(text) or _is_benign_order_question(text)) or (ack and pending_offer)):
+                    or (not cart_unchanged and (not (ack or asks_order_total(text) or _is_benign_order_question(text))
+                                                or (ack and pending_offer)))):
                 return None
             pending_offer = False
         if role == "model" and _ORDER_OFFER.search(text):
@@ -506,7 +510,12 @@ def reuse_checkout_snapshot(snapshot, text, instruction, now, *, history=()):
     """Reprice a previously validated cart only for an explicit total question."""
     if not asks_order_total(text):
         return None
-    checkout = _usable_checkout_snapshot(snapshot, instruction, now, history, text)
+    return verified_snapshot_quote(snapshot, instruction, now, history=history, current_text=text)
+
+
+def verified_snapshot_quote(snapshot, instruction, now, *, history=(), current_text=None, cart_unchanged=False):
+    """Price a current validated cart for a caller with an established checkout intent."""
+    checkout = _usable_checkout_snapshot(snapshot, instruction, now, history, current_text, cart_unchanged=cart_unchanged)
     if checkout is None:
         return None
     value, tariff, rates = checkout

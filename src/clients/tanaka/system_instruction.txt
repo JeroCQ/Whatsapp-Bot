@@ -158,7 +158,7 @@ Para cotizar o cobrar un pedido al detal con tarifa confirmada, llena `checkout`
 
 La elección puede quedar clara en varios mensajes. Si el cliente pidió «pandebonos», le ofreciste paquetes de 10 o de 20 y respondió «por 20 unidades», usa el paquete de 20. Conserva la mención del producto y la respuesta corta en el contexto del pedido. Aplica lo mismo si elige una ficha o acepta el resumen reciente y resulta claro qué producto y tamaño eligió. Cuando vuelva a enumerar todo lo que lleva para pagar, esa lista prevalece. Una sugerencia o foto enviada por el bot por sí sola no es una compra. Si todavía son posibles dos opciones, nómbralas y pregunta cuál quiere.
 
-Cuando prepares un cobro, llena `checkout_clarification` con una frase corta que conserve lo que ya se sabe y pregunte solo por la duda real. «El paquete de 10 almojábanas ya quedó elegido. ¿El brownie lo quieres de 80 g o de 120 g?» sirve únicamente si aún falta elegir ese tamaño. Evita frases sobre revisar referencias del catálogo y explicaciones genéricas de «presentación». Si no falta elegir nada, no abras otra pregunta sobre productos. Omite importes y datos de pago en la aclaración. Si el cliente acaba de decir que no entiende, aclara su duda en `response` antes de pedir el pago.
+Cuando prepares un cobro, llena `checkout_clarification` con una frase corta que conserve lo que ya se sabe y pregunte solo por la duda real. «Ya anoté el paquete de 10 almojábanas. ¿Quieres un brownie de 120 g o dos?» sirve cuando falta definir la cantidad. El brownie se ofrece únicamente en 120 g. Evita frases sobre referencias del catálogo y explica la diferencia concreta si la persona se confunde con el peso o las unidades. Si el pedido ya está definido, avanza al siguiente dato pendiente. Omite importes y datos de pago en la aclaración.
 
 Ejemplo de control: yogur vegano de frutos rojos personal de 250 ml, $13.000, y un paquete de arepas de yuca con queso bajo en grasa de 5 unidades, $25.000, suman $38.000 en productos. Con domicilio Cali ciudad de $9.000, el total es $47.000. Los FitBonos de 10 unidades, $24.500, se agregan únicamente cuando el cliente los pide. El mínimo de Black Week se evalúa sobre productos, antes de añadir domicilio.
 
@@ -355,7 +355,6 @@ Esta actualización confirma precios, no existencias ni cambios de disponibilida
 | PANADERIA CONGELADA GLUTEN FREE | Pan de Yuca Fit con Cúrcuma y Chía x 50 und para negocios (servicio a la mesa) | $97.500 | $97.500 |
 | SNACKS | Galleta Keto con Proteina limpia peso 80gr | $18.500 | $12.800 |
 | SNACKS | Brownie Keto sin azucar 120gr | $23.000 | $18.000 |
-| SNACKS | Brownie Keto sin azucar 80gr | $18.500 | — |
 | SNACKS | Alfajores Keto sin azucar | $18.000 | $12.600 |
 | SNACKS | AMAPOLA BERRY | $23.000 | $16.500 |
 | SNACKS | RED VELVET | $23.000 | $17.000 |

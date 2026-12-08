@@ -59,6 +59,8 @@ class PaymentReviewCommand(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     actor: str = Field(min_length=1, max_length=200)
     decision: Literal["verified", "dismissed"]
+    amount_cop: int | None = Field(default=None, strict=True, gt=0, le=2_000_000_000)
+    checkout_revision: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def create_router(
@@ -300,7 +302,8 @@ def create_router(
         from payment_reviews import PaymentReviewError, mark_review
         try:
             with phone_lock(phone):
-                return mark_review(supabase, business_id, phone, source_message_id, body.decision, body.actor)
+                return mark_review(supabase, business_id, phone, source_message_id, body.decision, body.actor,
+                                   amount_cop=body.amount_cop, checkout_revision=body.checkout_revision)
         except PaymentReviewError as error:
             raise HTTPException(error.status_code, str(error)) from None
         except Exception:

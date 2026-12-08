@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 from config import config
+from checkout_payment import CheckoutIntent, checkout_identity, payment_destination, verified_total
 from file_catalog import (
     PresavedFile,
     active_photo_portfolio,
@@ -53,7 +54,7 @@ from tanaka_checkout import (
     MONEY, PRESENTATION_EXPLANATION, RetailCheckout, active_order_history, asks_order_total, asks_what_presentation_means, contains_payment_coordinates,
     checkout_snapshot_is_current, checkout_snapshot_was_changed, delivery_only_reply, order_customer_text,
     quote_with_snapshot, requests_verified_payment, reuse_checkout_snapshot, safe_quote_clarification,
-    selected_bold_transfer, selected_delivery_zone,
+    selected_delivery_zone, verified_snapshot_quote,
 )
 from database import (
     ensure_bot_only_state,
@@ -77,21 +78,16 @@ client = genai.Client(
 _gemini_semaphore = threading.BoundedSemaphore(config.GEMINI_MAX_CONCURRENT)
 
 
-def _call_gemini(operation: str, generate, *, attempts=None, model_name="gemini-flash-latest"):
+def _call_gemini(operation: str, generate, *, model_name=None):
     """Bound provider calls and this process's semaphore wait before handoff."""
-    fallback = None
-    if operation == "message_logic":
-        fallback_model = "gemini-3.1-flash-lite"
-        fallback = (fallback_model, lambda options: generate(options, model_name=fallback_model))
     return run_gemini(
         operation,
         generate,
         semaphore=_gemini_semaphore,
-        model_name=model_name,
-        fallback=fallback,
+        model_name=model_name or config.GEMINI_MESSAGE_MODEL,
         request_timeout_seconds=config.GEMINI_REQUEST_TIMEOUT_SECONDS,
         operation_timeout_seconds=config.GEMINI_OPERATION_TIMEOUT_SECONDS,
-        attempts=config.GEMINI_RETRY_ATTEMPTS if attempts is None else attempts,
+        attempts=1,
         base_seconds=config.GEMINI_RETRY_BASE_SECONDS,
         max_seconds=config.GEMINI_RETRY_MAX_SECONDS,
         jitter_seconds=config.GEMINI_RETRY_JITTER_SECONDS,
@@ -102,14 +98,14 @@ def generate_return_analysis(instructions: str, payload: str, *, mode="return") 
     from customer_insights import ConversationFacts
 
     live = mode == "human"
-    model = "gemini-3.1-flash-lite" if live else "gemini-flash-latest"
+    model = config.GEMINI_MESSAGE_MODEL
     answer = _call_gemini("human_order_analysis" if live else "return_analysis", lambda http_options: client.models.generate_content(
         model=model, contents=payload,
         config=types.GenerateContentConfig(
             http_options=http_options, system_instruction=instructions, response_mime_type="application/json",
             response_schema=ConversationFacts, temperature=0.1, max_output_tokens=1024,
         ),
-    ), attempts=1, model_name=model)
+    ), model_name=model)
     return answer.text
 
 
@@ -126,7 +122,7 @@ def _record_gemini_failure(error: Exception, operation: str, started_at: float, 
     status = gemini_error_status_code(error)
     operational_event(
         "GEMINI_OPERATION_FAILED", phone=phone, stage="GEMINI", reason=category,
-        result="failed", operation=operation, model="gemini-flash-latest",
+        result="failed", operation=operation, model=config.GEMINI_MESSAGE_MODEL,
         provider_status=status, error_type=type(error).__name__,
         duration_ms=max(0, int((time.perf_counter() - started_at) * 1000)),
     )
@@ -152,6 +148,7 @@ class BotResponse(BaseModel):
     send_files_before_response: bool = False
     follow_up_message: str | None = None
     follow_up_delay_minutes: int = 120
+    checkout_intent: CheckoutIntent | None = None
 
 
 class QualifiedPurchaseResponse(BotResponse):
@@ -224,22 +221,7 @@ def _receipt_checkout_reply(values, known, phone):
     return " ".join(part for part in (delivery_request, invoice_request) if part)
 
 
-def _tanaka_quote_next_step(customer_text, instruction, draft, remembered, phone, model_reply):
-    """Follow a verified quote with the agreed payment and only missing details."""
-    key = re.search(r"\*\*(@bold[0-9A-Za-z_]+)\*\*", instruction) if selected_bold_transfer(customer_text) else None
-    if key:
-        selected_zone = selected_delivery_zone(customer_text, instruction)
-        draft_zone = draft.get("destination", "") if isinstance(draft, dict) else ""
-        destination = selected_zone or str(draft_zone or "")
-        known = dict(remembered)
-        if destination == "Valle de Lili":
-            known.update(Barrio=destination, Ciudad="Cali")
-        fields = ["Nombre"] if destination.lower() == "recogida" else ["Nombre", "Teléfono", "Ciudad", "Barrio", "Dirección"]
-        if re.search(r"\b(?:quiero|necesito|enviame|solicito|requiero) (?:la |una )?factura\b", _payment_text(customer_text)):
-            fields += ["Documento", "Email"]
-        details = _receipt_checkout_reply(fields, known, phone) if destination else ""
-        receipt = "Envíame el comprobante por aquí." if "?" in details else "¿Me envías el comprobante por aquí?"
-        return "\n".join(part for part in (f"Llave Bold {key[1]}", receipt, details) if part)
+def _quote_next_step(model_reply):
     if model_reply and not MONEY.search(model_reply) and not contains_payment_coordinates(model_reply) and "?" in model_reply:
         return model_reply
     return "¿Confirmamos el pedido así?"
@@ -257,6 +239,7 @@ class BotTurn:
     catalog_support_only: bool = False
     photo_portfolio: bool = False
     reply_quality: tuple[str, ...] = ()
+    payment_readiness: dict | None = None
 
 
 FILE_CATALOG = load_file_catalog(config.PRESAVED_FILES_JSON, "PRESAVED_FILES_JSON")
@@ -351,7 +334,7 @@ def transcribe_audio_message(audio_bytes: bytes, mime_type: str = "audio/ogg") -
         response = _call_gemini(
             "audio_transcription",
             lambda http_options: client.models.generate_content(
-                model="gemini-flash-latest",
+                model=config.GEMINI_MESSAGE_MODEL,
                 contents=[
                     "Transcribe este audio de WhatsApp en español. "
                     "Devuelve únicamente el texto que dijo el cliente, sin explicaciones.",
@@ -431,17 +414,18 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     if remembered_order == "Sin productos confirmados todavía" and len(active_history) == len(history):
         remembered_order = state_record.get("order_summary") or remembered_order
     control_version = current_trace().get("crm_control_version", state_record.get("crm_control_version"))
-    memory_fence = {"control_version": control_version} if tanaka and type(control_version) is int else {}
+    memory_fence = {"control_version": control_version} if type(control_version) is int else {}
     snapshot = remembered_data.get("_tanaka_checkout") if tanaka and not is_image else None
     if snapshot and checkout_snapshot_was_changed(snapshot, SYSTEM_INSTRUCTION, history=history, current_text=text):
         remembered_data.pop("_tanaka_checkout", None)
+        remembered_data.pop("_chatty_checkout", None)
         snapshot = None
         remembered_order = "Sin productos confirmados todavía"
     snapshot_current = bool(snapshot) and checkout_snapshot_is_current(
         snapshot, SYSTEM_INSTRUCTION, colombia_now, history=history, current_text=text,
     )
     update_conversation_memory(phone, remembered_data, remembered_order, **memory_fence)
-    context_json = serialize_untrusted_messages(recent_turns)
+    context_json = serialize_untrusted_messages(recent_turns[-18:])
     current_message_json = serialize_current_message(text)
     colombia_time = colombia_now.strftime("%A %Y-%m-%d, %H:%M")
     policy = load_business_policy(config.BUSINESS_ID)
@@ -495,7 +479,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         current_facts["Teléfono"] = True
     customer_city = _payment_text(remembered_data.get("Ciudad")).strip()
     same_day_allowed = not closed and local.hour < (12 if local.weekday() == 5 else 17)
-    portfolio_question = (TANAKA_PORTFOLIO_TODAY if same_day_allowed and customer_city in {"", "cali", "santiago de cali"}
+    portfolio_question = (TANAKA_PORTFOLIO_TODAY if same_day_allowed and customer_city in {"cali", "santiago de cali"}
                           else TANAKA_PORTFOLIO_NEXT_STEP)
     available_files = (
         {file_id: item for file_id, item in FILE_CATALOG.items() if file_id != primary_catalog}
@@ -556,6 +540,30 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             return f"{reply.rstrip()} {question}".lstrip()
         return reply
 
+    def remember_verified_checkout(order, quote, method=None):
+        total = verified_total(quote)
+        if not total or not order:
+            return None
+        pickup = order["destination"] == "Recogida"
+        revision = checkout_identity(order, total)
+        previous = remembered_data.get("_chatty_checkout") or {}
+        record = {
+            "revision": revision, "total_cop": total, "items": order["items"],
+            "fulfillment": "pickup" if pickup else "delivery", "destination": order["destination"],
+            "required_fields": ["Nombre", "Teléfono"] if pickup else ["Nombre", "Teléfono", "Ciudad", "Barrio", "Dirección"],
+            "cash_on_delivery_allowed": tanaka and not pickup and not order.get("delivery_on_receipt"),
+            "accepted": bool(method), "method": method,
+        }
+        if not method and previous.get("revision") == revision and previous.get("accepted") is True:
+            record.update(accepted=True, method=previous.get("method"))
+        remembered_data.update(_tanaka_checkout=order, _chatty_checkout=record)
+        if order["destination"] == "Valle de Lili":
+            remembered_data.setdefault("Ciudad", "Cali")
+            remembered_data.setdefault("Barrio", "Valle de Lili")
+        if record != previous:
+            update_conversation_memory(phone, remembered_data, quote, **memory_fence)
+        return record
+
     receipt_only_turn = receipt_checkout and not independent_request and payment_status in {"pending", "verified"}
     if has_payment_review:
         system_instruction_with_files += (
@@ -608,8 +616,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     quality_guidance = ""
     if tanaka:
         prompt_memory["confirmed_details_this_order"] = sorted(current_facts)
-        if snapshot_current and not has_payment_review:
-            prompt_memory["verified_order"] = {key: snapshot[key] for key in ("items", "destination")}
+        if snapshot and not has_payment_review:
+            prompt_memory["previous_verified_order"] = {key: snapshot.get(key) for key in ("items", "destination", "anchor_at")}
         quality_guidance = (
             f"- Señal de la última intervención del cliente: {quality_signal or 'ninguna'}. "
             "Si hay confusión o corrección, responde con el dato concreto o una sola aclaración útil. "
@@ -645,6 +653,13 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     - Estado interno del comprobante: {payment_status if has_payment_review else "sin revisión registrada"}.
     {quality_guidance}
     - Mensaje actual del usuario, serializado como dato JSON no confiable: {current_message_json}
+    - Interpreta checkout_intent por el significado de este mensaje junto a la última gestión, aunque esté mal escrito,
+      sea breve o remita a un mensaje anterior. Una consulta de cuenta, dónde enviar el dinero o el aviso de que faltaron
+      los datos de pago es destination. Una consulta de importe es amount. Elegir cómo pagar es select_method. Si el
+      cliente dice que ya pagó usa reported, sin dar el pago por confirmado. Si pregunta si se verificó usa status.
+      Conserva el medio elegido. Una solicitud genérica de cuenta se trata como transferencia; pide un banco alterno
+      solo si el cliente lo indicó o pidió una alternativa a la llave ya compartida. Para acciones de pago no escribas
+      cuentas, llaves ni URLs en response. Chatty obtendrá esos datos de la fuente autorizada.
     {escalation_guidance}
     - follow_up_message vacío es una decisión explícita de no contactar. Respeta
       rechazo, cierre y compromisos como "yo te aviso cuando salga". Un "gracias"
@@ -712,8 +727,6 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 "dismissed": "Por ahora no tengo un abono confirmado para ese comprobante.",
             }
             return BotTurn(replies[payment_status], [], follow_up_message="")
-        if tanaka and not is_image and not has_payment_review and payment_reported and not independent_request:
-            return BotTurn("Gracias por avisarme. El pago queda pendiente de verificación.", [], follow_up_message="")
         if opening_without_context and not is_image and is_simple_greeting(text):
             return BotTurn(f"¡Hola! 😊 {purchase_type_question}", [])
         if tanaka and not is_image and tanaka_cali_question(text):
@@ -795,8 +808,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         failure_stage = "provider"
         response = _call_gemini(
             "message_logic",
-            lambda http_options, model_name="gemini-flash-latest": client.models.generate_content(
-                model=model_name,
+            lambda http_options: client.models.generate_content(
+                model=config.GEMINI_MESSAGE_MODEL,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     http_options=http_options,
@@ -805,7 +818,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                     response_schema=(ReceiptCheckoutResponse if receipt_only_turn else
                                      TanakaCheckoutResponse if config.BUSINESS_ID == "tanaka" else
                                      QualifiedPurchaseResponse if policy.qualify_purchase_type else BotResponse),
-                    temperature=0.1, # Bajamos un poco más la temperatura para máxima adherencia a las reglas
+                    temperature=0.1,
+                    max_output_tokens=2048,
                 ),
             ),
         )
@@ -814,6 +828,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         print(f"[METRIC] gemini_message_logic phone={phone} duration_ms={duration_ms}")
         
         ai_data = _parse_gemini_response(response.text)
+        raw_intent = ai_data.get("checkout_intent")
+        intent = CheckoutIntent.model_validate(raw_intent) if isinstance(raw_intent, dict) else None
         
         response_text = preapproved_retail_reply or ai_data.get("response", "")
         trigger_handoff = ai_data.get("trigger_handoff", False) and not preapproved_retail_reply
@@ -881,6 +897,51 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                     + (purchase_type_question if qualification_pending else "¿Qué producto buscas?")
                 )
 
+        can_handle_payment = not is_image and not independent_request and not deterministic_b2b_reason and not presentation_reason
+        if can_handle_payment and (payment_reported or (intent and intent.action in {"reported", "status"})):
+            if payment_status == "verified":
+                reply = "El abono está verificado. El equipo se encarga de registrar el pedido."
+            elif payment_status == "pending":
+                reply = "Recibí el comprobante. El abono está pendiente de revisión por el equipo."
+            else:
+                reply = "El abono está pendiente de verificación. ¿Me compartes el comprobante por aquí?"
+            return BotTurn(reply, [], follow_up_message="")
+
+        if (can_handle_payment and not has_payment_review and intent
+                and intent.action in {"destination", "select_method"}):
+            quote = verified_snapshot_quote(
+                snapshot, SYSTEM_INSTRUCTION, colombia_now, history=history, current_text=text,
+                cart_unchanged=intent.cart_unchanged,
+            ) if snapshot else None
+            order = snapshot if quote else None
+            already_quoted = bool(quote)
+            if not quote and tanaka:
+                quote, _, order = quote_with_snapshot(
+                    ai_data.get("checkout"), SYSTEM_INSTRUCTION, current_customer_text, colombia_now,
+                    history=history, recap=response_text, current_text=text,
+                )
+            previous = remembered_data.get("_chatty_checkout") or {}
+            method = intent.method or previous.get("method") or "transfer"
+            approved = payment_destination(SYSTEM_INSTRUCTION, method)
+            if approved:
+                method, details = approved
+                if quote:
+                    record = remember_verified_checkout(order, quote, method)
+                    readiness = None if not record else {
+                        "quote_id": record["revision"], "method": "bank_transfer", "verified_total_cop": record["total_cop"],
+                    }
+                    reply = f"{details} ¿Me envías el comprobante por aquí?"
+                    return BotTurn(reply if already_quoted else f"{quote}\n\n{reply}", [], payment_readiness=readiness)
+                return BotTurn(f"{details} Espera a que te confirme el total antes de transferir.", [], follow_up_message="")
+            if method == "cash" and tanaka and quote and order["destination"] != "Recogida" and not order.get("delivery_on_receipt"):
+                record = remember_verified_checkout(order, quote, "cash")
+                if record:
+                    question = _receipt_checkout_reply(record["required_fields"], current_facts, phone)
+                    reply = "Anoté el pago en efectivo contraentrega."
+                    if question:
+                        reply += f" {question}"
+                    return BotTurn(reply if already_quoted else f"{quote}\n\n{reply}", [], follow_up_message="")
+
         if not handoffs_enabled:
             trigger_handoff = False
             reason = ""
@@ -904,7 +965,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if (tanaka and not trigger_handoff and not has_payment_review and not presentation_reason and not is_terminal_customer_message(text)
                 and not deterministic_b2b_reason and not independent_request and not preapproved_retail_reply):
             checkout = ai_data.get("checkout")
-            wants_total = asks_order_total(text)
+            wants_total = asks_order_total(text) or bool(intent and intent.action == "amount")
             supplied_zone_now = bool(selected_delivery_zone(text, SYSTEM_INSTRUCTION))
             wants_checkout = wants_total or re.search(
                 r"\b(?:cuanto\s+(?:debo|tengo que)\s+(?:pagar|transferir)|"
@@ -927,15 +988,17 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                     recap=response_text if wants_total or supplied_zone_now else "",
                     current_text=text,
                 )
+                if not quote and snapshot and wants_total and not checkout:
+                    quote = verified_snapshot_quote(
+                        snapshot, SYSTEM_INSTRUCTION, colombia_now, history=history, current_text=text,
+                        cart_unchanged=bool(intent and intent.cart_unchanged),
+                    )
+                    verified_order = snapshot if quote else None
                 if quote:
                     verified_quote = True
-                    next_step = _tanaka_quote_next_step(customer_text, SYSTEM_INSTRUCTION, checkout,
-                                                       current_facts, phone, response_text)
+                    next_step = _quote_next_step(response_text)
                     response_text = f"{quote}\n\n{next_step}"
-                    if verified_order and verified_order != snapshot:
-                        remembered_data["_tanaka_checkout"] = verified_order
-                        order_summary = "\n".join(line for line in quote.splitlines() if line.startswith(("•", "Domicilio", "Total")))
-                        update_conversation_memory(phone, remembered_data, order_summary, **memory_fence)
+                    remember_verified_checkout(verified_order, quote)
                 elif payable or checkout or not MONEY.search(response_text) or re.search(
                     r"\b(?:total|pag[oa]|transfiero|domicilio)\b", _payment_text(text),
                 ):
@@ -943,6 +1006,10 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                                       reason="missing_tariff_or_customer_order_evidence", result="clarification_requested")
                     response_text = safe_quote_clarification(ai_data.get("checkout_clarification"), clarification, history)
                     ai_data["follow_up_message"] = ""
+
+        if contains_payment_coordinates(response_text) and not has_payment_review:
+            response_text = "¿Por qué medio prefieres pagar? Te comparto los datos autorizados para ese medio."
+            ai_data["follow_up_message"] = ""
 
         # A greeting by itself can never satisfy a handoff rule. Keep this deterministic
         # so a model classification error cannot pause a newly resolved conversation.

@@ -1,10 +1,11 @@
 from datetime import datetime, timedelta, timezone
 import unittest
 
+from checkout_payment import CheckoutIntent, payment_destination, verified_total
 from tanaka_checkout import (
     QUOTE_UNAVAILABLE, asks_order_total, checkout_snapshot_is_current, checkout_snapshot_was_changed,
     order_customer_text, quote_and_clarification, quote_with_snapshot, reuse_checkout_snapshot,
-    safe_quote_clarification, selected_bold_transfer, validated_quote,
+    safe_quote_clarification, selected_bold_transfer, validated_quote, verified_snapshot_quote,
 )
 
 
@@ -21,6 +22,30 @@ TARIFF = """
   * **Valle de Lili:** $10.000
   * **Jamundí:** $20.000
 """
+
+
+def test_implicit_payment_destination_preserves_verified_quote_and_uses_the_current_business():
+    now = datetime(2026, 12, 7, 21, 27, tzinfo=timezone.utc)
+    initial = [{"id": 11, "role": "user", "content": "Quiero la torta Red Velvet"},
+               {"id": 12, "role": "user", "content": "En Valle de Lili"}]
+    for row in initial:
+        row["created_at"] = (now - timedelta(minutes=4)).isoformat()
+    draft = {"items": [{"product": "RED VELVET", "packs": 1, "evidence": initial[0]["content"]}], "destination": "Valle de Lili"}
+    _, _, snapshot = quote_with_snapshot(draft, TARIFF, order_customer_text(initial, initial[-1]["content"]),
+                                          now, history=initial, current_text=initial[-1]["content"])
+    assert snapshot
+    for text in ("No me enviaron los datos", "A dónde envío la transferencia", "Número de cuenta"):
+        history = [*initial, {"id": 13, "role": "user", "content": text, "created_at": now.isoformat()}]
+        intent = CheckoutIntent(action="destination", method="transfer", cart_unchanged=True)
+        quote = verified_snapshot_quote(snapshot, TARIFF, now, history=history, current_text=text, cart_unchanged=intent.cart_unchanged)
+        assert verified_total(quote) == 33000
+        assert payment_destination("Cuenta de Ahorros Bancolombia 000-012345-12**\n**@boldTEST01**", intent.method) == (
+            "bold", "Puedes transferir a nuestra llave Bold @boldTEST01.")
+    assert payment_destination("**Cuenta de Ahorros Bancolombia 123-123456-12**", "transfer")[0] == "bancolombia"
+    assert payment_destination("Medios inexistentes", "transfer") is None
+    edit = "Quita la Red Velvet"
+    assert verified_snapshot_quote(snapshot, TARIFF, now, history=[*initial, {"id": 13, "role": "user", "content": edit,
+        "created_at": now.isoformat()}], current_text=edit, cart_unchanged=True) is None
 
 
 def test_itemized_retail_quote_rejects_product_the_customer_did_not_order():
