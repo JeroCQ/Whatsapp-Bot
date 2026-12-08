@@ -597,7 +597,7 @@ def schedule_follow_up_sequence(phone_number: str, plan, *, customer_message_rec
             return
         source_event_id = current_trace().get("source_event_id", "")
         resume_plan = ""
-        if (config.BUSINESS_ID == "tanaka" and control_kwargs and source_event_id and
+        if (control_kwargs and source_event_id and
                 plan.stage in {"FIRST_RESPONSE", "CATALOG_SENT"} and not agreed_not_before):
             resume_plan = json.dumps({
                 "stage": plan.stage, "reference": window_start.isoformat(), "event": source_event_id,
@@ -639,7 +639,8 @@ def _can_resume_follow_up(phone, state, logs, reference, source_event_id):
         return False
     data = state.get("customer_data") or {}
     order = ((data.get("_human_context") or {}).get("current_order") or {})
-    if (state.get("pending_order") or state.get("current_state") in {"PAYMENT_PENDING", "PICKUP_INSTRUCTIONS"}
+    if (state.get("pending_order") or (data.get("_chatty_checkout") or {}).get("accepted") is True
+            or state.get("current_state") in {"PAYMENT_PENDING", "PICKUP_INSTRUCTIONS"}
             or order.get("status") in {"in_progress", "awaiting_payment", "needs_review"}):
         return False
     if any(
@@ -2676,8 +2677,8 @@ app.include_router(create_control_router(config, lambda: get_control_store(),
     lambda phone, text: send_whatsapp_message(phone, text), get_message_logs,
     invalidate_follow_up, phone_lock,
     media_factory=lambda: MediaService(config, supabase),
-    suspend_followup=suspend_follow_up if config.BUSINESS_ID == "tanaka" else None,
-    resume_followup=resume_follow_up_sequence if config.BUSINESS_ID == "tanaka" else None,
+    suspend_followup=suspend_follow_up if uses_crm(config) else None,
+    resume_followup=resume_follow_up_sequence if uses_crm(config) else None,
     send_media=lambda phone, media_id, kind, caption, filename:
         send_whatsapp_media(phone, media_id, kind, caption, filename)))
 app.include_router(create_source_router(config, lambda: get_source_reader()))
