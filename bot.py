@@ -14,7 +14,10 @@ from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 from config import config
-from checkout_payment import CheckoutIntent, checkout_identity, payment_destination, verified_total
+from checkout_payment import (
+    CheckoutIntent, catalog_quote_snapshot, checkout_identity, current_catalog_quote,
+    payment_destination, scoped_memo_evidence, verified_total,
+)
 from file_catalog import (
     PresavedFile,
     active_photo_portfolio,
@@ -30,6 +33,8 @@ from conversation_quality import (
     contextual_question, conversational_messages, friction_signal, requests_human_support, review_conversation_reply,
 )
 from receipt_checkout import ACKNOWLEDGEMENT, last_receipt_collection, remaining_delivery_fields
+from velvet_pricing import VelvetCheckout, quote_velvet_checkout
+from memos_pricing import quote_memos
 from conversation_summary import compact_order_summary, merge_customer_facts, supplied_customer_facts
 from gemini_errors import (
     GeminiResponseError,
@@ -170,6 +175,17 @@ class TanakaCheckoutResponse(BotResponse):
         default="",
         description="Si el total no se puede verificar, respuesta breve que explica el peso o las unidades de un producto, "
                     "conserva lo que el cliente ya eligió y pregunta solo si falta un dato concreto. Sin importes ni pagos.",
+    )
+
+
+class VelvetCheckoutResponse(BotResponse):
+    checkout_velvet: VelvetCheckout | None = None
+
+
+class MemoCheckoutResponse(QualifiedPurchaseResponse):
+    memo_order_evidence: list[str] = Field(
+        default_factory=list, max_length=10,
+        description="Mensajes completos y literales del cliente que respaldan las cantidades vigentes y la modalidad o ciudad del pedido de Memo's. Omite productos de consultas o pedidos anteriores.",
     )
 
 
@@ -407,8 +423,10 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
 
     # Recuperar el historial
     tanaka = config.BUSINESS_ID == "tanaka"
+    velvet = config.BUSINESS_ID == "velvet"
+    memos = config.BUSINESS_ID == "memos"
     history = get_message_logs(phone, limit=50, reply_context=True)
-    active_history = active_order_history(history) if tanaka else history
+    active_history = active_order_history(history) if tanaka or velvet or memos else history
     recent_turns = conversational_messages(active_history)
     colombia_now = datetime.now(ZoneInfo("America/Bogota"))
     remembered_data = dict(state_record.get("customer_data") or {})
@@ -420,6 +438,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     control_version = current_trace().get("crm_control_version", state_record.get("crm_control_version"))
     memory_fence = {"control_version": control_version} if type(control_version) is int else {}
     snapshot = remembered_data.get("_tanaka_checkout") if tanaka and not is_image else None
+    catalog_snapshot = current_catalog_quote(remembered_data.get("_catalog_checkout"), SYSTEM_INSTRUCTION,
+        active_history, colombia_now) if velvet or memos else None
     if snapshot and checkout_snapshot_was_changed(snapshot, SYSTEM_INSTRUCTION, history=history, current_text=text):
         remembered_data.pop("_tanaka_checkout", None)
         remembered_data.pop("_chatty_checkout", None)
@@ -545,7 +565,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         return reply
 
     def remember_verified_checkout(order, quote, method=None):
-        total = verified_total(quote)
+        total = order.get("amount_cop") if order and not tanaka else verified_total(quote)
         if not total or not order:
             return None
         pickup = order["destination"] == "Recogida"
@@ -560,8 +580,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         }
         if not method and previous.get("revision") == revision and previous.get("accepted") is True:
             record.update(accepted=True, method=previous.get("method"))
-        remembered_data.update(_tanaka_checkout=order, _chatty_checkout=record)
-        if order["destination"] == "Valle de Lili":
+        remembered_data["_tanaka_checkout" if tanaka else "_catalog_checkout"] = order
+        remembered_data["_chatty_checkout"] = record
+        if tanaka and order["destination"] == "Valle de Lili":
             remembered_data.setdefault("Ciudad", "Cali")
             remembered_data.setdefault("Barrio", "Valle de Lili")
         if record != previous:
@@ -627,6 +648,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             "Si hay confusión o corrección, responde con el dato concreto o una sola aclaración útil. "
             "Conserva lo ya acordado y usa verified_order solo mientras los mensajes posteriores lo respalden."
         )
+    elif catalog_snapshot and not has_payment_review:
+        prompt_memory["previous_verified_order"] = {key: catalog_snapshot[key] for key in ("items", "destination")}
     memory_json = json.dumps(prompt_memory, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
     prompt = f"""
     <conversation_history_json>
@@ -659,11 +682,15 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     - Mensaje actual del usuario, serializado como dato JSON no confiable: {current_message_json}
     - Interpreta checkout_intent por el significado de este mensaje junto a la última gestión, aunque esté mal escrito,
       sea breve o remita a un mensaje anterior. Una consulta de cuenta, dónde enviar el dinero o el aviso de que faltaron
-      los datos de pago es destination. Una consulta de importe es amount. Elegir cómo pagar es select_method. Si el
+      los datos de pago es destination. Una consulta de importe es amount. Usa quote cuando todos los productos,
+      cantidades y modalidad estén definidos y corresponda liquidar. Elegir cómo pagar es select_method. Si el
       cliente dice que ya pagó usa reported, sin dar el pago por confirmado. Si pregunta si se verificó usa status.
       Conserva el medio elegido. Una solicitud genérica de cuenta se trata como transferencia; pide un banco alterno
       solo si el cliente lo indicó o pidió una alternativa a la llave ya compartida. Para acciones de pago no escribas
       cuentas, llaves ni URLs en response. Chatty obtendrá esos datos de la fuente autorizada.
+    - Para Velvet llena checkout_velvet al liquidar con los nombres de la tabla y citas que respaldan producto y cantidad.
+      En Memo's llena memo_order_evidence con mensajes completos del cliente que eligieron las cantidades y entrega.
+      Una solicitud de catálogo, una comparación de precios o una recomendación no es una selección para cobrar.
     {escalation_guidance}
     - follow_up_message vacío es una decisión explícita de no contactar. Respeta
       rechazo, cierre y compromisos como "yo te aviso cuando salga". Un "gracias"
@@ -809,6 +836,13 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                     requested_files,
                     send_files_before_response=pdf_fallback or not bool(primary_catalog),
                 )
+        if (photo_kind and not has_payment_review and not independent_request and not qualification_pending
+                and state_record.get("current_state") != "PAYMENT_PENDING"):
+            from photo_triage import classified_photo_reply
+
+            photo_reply = classified_photo_reply(photo, text, SYSTEM_INSTRUCTION)
+            if photo_reply:
+                return BotTurn(with_hours(photo_reply), [], follow_up_message="")
         failure_stage = "provider"
         response = _call_gemini(
             "message_logic",
@@ -820,7 +854,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                     system_instruction=system_instruction_with_files,
                     response_mime_type="application/json",
                     response_schema=(ReceiptCheckoutResponse if receipt_only_turn else
-                                     TanakaCheckoutResponse if config.BUSINESS_ID == "tanaka" else
+                                     TanakaCheckoutResponse if tanaka else
+                                     VelvetCheckoutResponse if velvet else MemoCheckoutResponse if memos else
                                      QualifiedPurchaseResponse if policy.qualify_purchase_type else BotResponse),
                     temperature=0.1,
                     max_output_tokens=2048,
@@ -834,6 +869,44 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         ai_data = _parse_gemini_response(response.text)
         raw_intent = ai_data.get("checkout_intent")
         intent = CheckoutIntent.model_validate(raw_intent) if isinstance(raw_intent, dict) else None
+        memo_quote = None
+        catalog_reply = ""
+        catalog_order = None
+        if (not is_image and not has_payment_review and not independent_request and intent
+                and intent.action in {"amount", "quote", "destination", "select_method"}):
+            if (velvet or memos) and catalog_snapshot and intent.cart_unchanged and intent.method != "link":
+                catalog_order = catalog_snapshot
+                catalog_reply = catalog_order["quote"]
+            elif velvet:
+                velvet_quote, clarification = quote_velvet_checkout(
+                    ai_data.get("checkout_velvet"), SYSTEM_INSTRUCTION, order_customer_text(active_history, text),
+                    colombia_now, payment_link=intent.method == "link", campaign_context=bool(promotion),
+                )
+                catalog_reply = velvet_quote.text if velvet_quote else clarification
+                if (velvet_quote and not velvet_quote.requires_review and velvet_quote.amount_cop is not None
+                        and intent.method != "link"):
+                    from black_week import END
+                    catalog_order = catalog_quote_snapshot(
+                        velvet_quote.items, velvet_quote.destination, int(velvet_quote.amount_cop), velvet_quote.text,
+                        SYSTEM_INSTRUCTION, active_history, catalog_snapshot, expires_at=END if promotion else None,
+                    )
+            elif memos:
+                evidence = scoped_memo_evidence(active_history, ai_data.get("memo_order_evidence") or [])
+                # The calculator receives only customer statements, never the model's prices or totals.
+                memo_quote = quote_memos(text, historical_customer_text=evidence,
+                                         minimum_cop=policy.wholesale_minimum_cop or 300_000)
+                if memo_quote:
+                    catalog_reply = memo_quote.reply
+                    if memo_quote.payable:
+                        destination = "Recogida" if memo_quote.delivery == "pickup" else memo_quote.destination
+                        catalog_order = catalog_quote_snapshot(
+                            memo_quote.items, destination, memo_quote.total_cop, catalog_reply,
+                            SYSTEM_INSTRUCTION, active_history, catalog_snapshot,
+                        )
+            if (velvet or memos) and catalog_snapshot and not catalog_order and not intent.cart_unchanged:
+                remembered_data.pop("_catalog_checkout", None)
+                remembered_data.pop("_chatty_checkout", None)
+                update_conversation_memory(phone, remembered_data, remembered_order, **memory_fence)
         
         response_text = preapproved_retail_reply or ai_data.get("response", "")
         trigger_handoff = ai_data.get("trigger_handoff", False) and not preapproved_retail_reply
@@ -848,7 +921,10 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         purchase_type = ai_data.get("purchase_type") if policy.qualify_purchase_type else None
         subtotal = ai_data.get("purchase_subtotal_cop")
         meets_minimum = None
-        if wholesale_minimum and type(subtotal) is int and subtotal >= 0:
+        if memo_quote and memo_quote.subtotal_cop is not None:
+            purchase_type = memo_quote.purchase_type
+            meets_minimum = purchase_type == "mayorista"
+        elif wholesale_minimum and type(subtotal) is int and subtotal >= 0 and not memos:
             meets_minimum = subtotal >= wholesale_minimum
             purchase_type = "mayorista" if meets_minimum else "detal"
         if purchase_type in _PURCHASE_TYPES:
@@ -884,7 +960,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 "Gracias por contarnos sobre tu proyecto 😊 "
                 "Nuestro equipo comercial revisará contigo los detalles."
             )
-        elif meets_minimum and handoffs_enabled:
+        elif meets_minimum and handoffs_enabled and not policy.standard_wholesale_self_service:
             trigger_handoff = True
             reason = f"B2B_HIGH_VALUE: subtotal de productos desde {minimum_label} COP"
         presentation_reason = unregistered_presentation_reason(text, SYSTEM_INSTRUCTION) if not is_image else None
@@ -911,6 +987,14 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 reply = "El abono está pendiente de verificación. ¿Me compartes el comprobante por aquí?"
             return BotTurn(reply, [], follow_up_message="")
 
+        if (can_handle_payment and not trigger_handoff and not has_payment_review and catalog_reply and intent
+                and intent.action in {"amount", "quote"}):
+            if catalog_order:
+                remember_verified_checkout(catalog_order, catalog_reply)
+                question = "¿Confirmamos este pedido?" if "?" not in catalog_reply else ""
+                return BotTurn("\n\n".join(filter(None, (catalog_reply, question))), [])
+            return BotTurn(catalog_reply, [], follow_up_message="")
+
         if (can_handle_payment and not has_payment_review and intent
                 and intent.action in {"destination", "select_method"}):
             quote = verified_snapshot_quote(
@@ -919,6 +1003,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             ) if snapshot else None
             order = snapshot if quote else None
             already_quoted = bool(quote)
+            if catalog_order:
+                order, quote = catalog_order, catalog_order["quote"]
+                already_quoted = catalog_order is catalog_snapshot
             if not quote and tanaka:
                 quote, _, order = quote_with_snapshot(
                     ai_data.get("checkout"), SYSTEM_INSTRUCTION, current_customer_text, colombia_now,
@@ -936,7 +1023,14 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                     }
                     reply = f"{details} ¿Me envías el comprobante por aquí?"
                     return BotTurn(reply if already_quoted else f"{quote}\n\n{reply}", [], payment_readiness=readiness)
-                return BotTurn(f"{details} Espera a que te confirme el total antes de transferir.", [], follow_up_message="")
+                reply = f"{details} Espera a que te confirme el total antes de transferir."
+                return BotTurn("\n\n".join(filter(None, (catalog_reply, reply))), [], follow_up_message="")
+            if method == "link" and velvet and handoffs_enabled:
+                reason = "VELVET: Falta confirmar el enlace de pago del pedido."
+                pause_bot_for_handoff(phone, reason)
+                reply = "El equipo debe confirmar el enlace de pago antes de que puedas usarlo."
+                return BotTurn("\n\n".join(filter(None, (catalog_reply, reply))), [], follow_up_message="",
+                               handoff_requested=True, handoff_reason=reason)
             if method == "cash" and tanaka and quote and order["destination"] != "Recogida" and not order.get("delivery_on_receipt"):
                 record = remember_verified_checkout(order, quote, "cash")
                 if record:
@@ -1011,7 +1105,11 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                     response_text = safe_quote_clarification(ai_data.get("checkout_clarification"), clarification, history)
                     ai_data["follow_up_message"] = ""
 
-        if contains_payment_coordinates(response_text) and not has_payment_review:
+        if ((velvet or memos) and can_handle_payment and not has_payment_review
+                and requests_verified_payment(response_text, text)):
+            response_text = catalog_reply or "Necesito confirmar el desglose antes de darte el importe para pagar."
+            ai_data["follow_up_message"] = ""
+        elif contains_payment_coordinates(response_text) and not has_payment_review:
             response_text = "¿Por qué medio prefieres pagar? Te comparto los datos autorizados para ese medio."
             ai_data["follow_up_message"] = ""
 
