@@ -1,16 +1,19 @@
 import hashlib
 import json
 import re
+from datetime import timedelta
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+from follow_up_policy import parse_timestamp
 
 
 PaymentMethod = Literal["transfer", "bold", "bancolombia", "nequi", "daviplata", "link", "cash", "card"]
 
 
 class CheckoutIntent(BaseModel):
-    action: Literal["destination", "amount", "reported", "status", "select_method"] = Field(
+    action: Literal["destination", "amount", "quote", "reported", "status", "select_method"] = Field(
         description="Current customer intent, interpreted in context. Destination includes asking where to transfer, asking for an account or saying payment details never arrived. Reported means the customer says a payment was made, independently of verification.",
     )
     method: PaymentMethod | None = Field(
@@ -56,3 +59,41 @@ def verified_total(quote: str | None) -> int | None:
 def checkout_identity(snapshot: dict, total: int) -> str:
     order = {key: snapshot.get(key) for key in ("items", "destination", "delivery_on_receipt", "anchor_id")}
     return hashlib.sha256(json.dumps([order, total], sort_keys=True).encode()).hexdigest()[:32]
+
+
+def scoped_memo_evidence(history: list[dict], excerpts: list[str]) -> str:
+    """Recover literal customer selections, retaining the actual recent turns' order."""
+    if not excerpts or any(not isinstance(value, str) or not value.strip() for value in excerpts):
+        return ""
+    selected = {" ".join(value.casefold().split()) for value in excerpts[:10]}
+    messages = [str(row.get("content") or "") for row in history if row.get("role") == "user"]
+    actual = {" ".join(value.casefold().split()): index for index, value in enumerate(messages) if value.strip()}
+    if not selected.issubset(actual):
+        return ""
+    return "\n".join(messages[actual[value]] for value in sorted(selected, key=actual.get))
+
+
+def current_catalog_quote(saved: dict, instruction: str, history: list[dict], now) -> dict | None:
+    if not isinstance(saved, dict) or saved.get("tariff") != hashlib.sha256(instruction.encode()).hexdigest():
+        return None
+    anchor = next((row for row in history if row.get("role") == "user" and row.get("id") == saved.get("anchor_id")), None)
+    observed = parse_timestamp(anchor.get("created_at")) if anchor else None
+    if not observed or not observed <= now < observed + timedelta(hours=24):
+        return None
+    expires = parse_timestamp(saved.get("expires_at"))
+    return saved if not expires or now < expires else None
+
+
+def catalog_quote_snapshot(items, destination, amount, quote, instruction, history, previous, *, expires_at=None):
+    """Tie even an identical later order to its own original customer activity."""
+    anchor = next((row for row in reversed(history) if row.get("role") == "user" and type(row.get("id")) is int), None)
+    if not anchor or not items or not destination or type(amount) is not int or amount <= 0:
+        return None
+    snapshot = {
+        "items": items, "destination": destination, "amount_cop": amount, "quote": quote,
+        "anchor_id": anchor["id"], "tariff": hashlib.sha256(instruction.encode()).hexdigest(),
+        "expires_at": expires_at.isoformat() if expires_at else None,
+    }
+    if previous and all(snapshot[key] == previous.get(key) for key in ("items", "destination", "amount_cop", "tariff", "expires_at")):
+        snapshot["anchor_id"] = previous["anchor_id"]
+    return snapshot
