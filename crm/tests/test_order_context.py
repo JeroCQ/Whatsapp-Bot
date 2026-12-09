@@ -55,3 +55,21 @@ def test_actual_order_close_does_not_show_previous_cart():
 
     assert order["status"] == "closed"
     assert order["summary"] == ""
+
+
+def test_visual_selection_projects_existing_chat_without_writing_or_assuming_payment():
+    photo = message(1, "user", "[Archivo/image] 2 de estos")
+    photo["metadata"]["photo_triage"] = {
+        "kind": "known_product", "product_name": "Pan de Yuca Fit con Cúrcuma y Chía x 10 und",
+    }
+    handoff = message(2, "system", "HANDOFF: solicitud explícita de asesor")
+    result = project_current_order([photo, handoff], None, None)
+
+    assert result["summary"] == "2 × Pan de Yuca Fit con Cúrcuma y Chía x 10 und"
+    assert result["status"] == "in_progress"
+    assert result["next_step"] == "Confirmar modalidad de entrega y liquidar el pedido."
+    assert result["evidence_ids"] == [1]
+
+    quote = message(3, "model", "2 × Pan de Yuca Fit $50.000\nTotal a pagar: $50.000")
+    assert project_current_order([photo, handoff, quote], None, None)["status"] == "awaiting_payment"
+    assert project_current_order([photo, message(3, "user", "Cancela mi pedido")], None, None)["summary"] == ""

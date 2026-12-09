@@ -6,6 +6,7 @@ from datetime import timedelta
 from typing import Any
 
 from crm_service.classification import order, timestamp
+from crm_service.visual_order import visual_order_line
 
 
 ACCEPTED = {"accepted", "sent", "delivered", "read"}
@@ -159,7 +160,14 @@ def project_current_order(messages, saved, payment_review):
     candidates = [(row, *_quote(row["content"]), _unpriced_cart(row["content"]))
                   for row in messages[boundary + 1:] if _accepted_message(row) and row.get("content")]
     current = next((candidate for candidate in reversed(candidates) if candidate[1] or candidate[-1]), None)
-    if current and (not saved or not _saved_is_newer(saved, current[0])):
+    visual = next(((row, line) for row in reversed(messages[boundary + 1:]) if (line := visual_order_line(row))), None)
+    if visual and (not current or order(visual[0]) > order(current[0])) and (
+        not saved or not _saved_is_newer(saved, visual[0])
+    ):
+        row, label = visual
+        saved = _from_message(row, "in_progress", label)
+        saved["next_step"] = "Confirmar modalidad de entrega y liquidar el pedido."
+    elif current and (not saved or not _saved_is_newer(saved, current[0])):
         row, items, charges, shipping, cart = current
         if items:
             prior = next(((older, earlier_cart) for older, _, _, _, earlier_cart in reversed(candidates)
