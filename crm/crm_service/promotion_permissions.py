@@ -19,6 +19,7 @@ BLACK_WEEK_CHOICES = {
     "granted": ("Quiero promociones exclusivas", "Seguir recibiendo promos"),
     "revoked": ("Prefiero perder las promociones", "Prefiero perder promos"),
 }
+TANAKA_REMINDER_GRANTS = ("Sí, quiero más promos", "Si, quiero más promos")
 
 
 def apply_event(session, event, question):
@@ -97,7 +98,11 @@ def project_permission_message(session, message):
             return
         if version == BLACK_WEEK_VERSION and (
                 sender_id != BLACK_WEEK_SENDERS.get(message.business_id) or question_id is None
-                or question_id == inbound_id or message.content not in BLACK_WEEK_CHOICES.get(choice, ())):
+                or question_id == inbound_id or (
+                    message.content not in BLACK_WEEK_CHOICES.get(choice, ())
+                    and not (message.business_id == "tanaka" and choice == "granted"
+                             and message.content in TANAKA_REMINDER_GRANTS)
+                )):
             return
         event = session.get(PromotionPermissionEvent, (message.business_id, sender_id, inbound_id))
         if event is None:
