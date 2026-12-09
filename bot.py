@@ -52,7 +52,10 @@ from commercial_intents import (
     requests_full_catalog_pdf, requests_general_products, requests_photo_portfolio, requests_tanaka_product_photos,
     tanaka_cali_question, tanaka_generic_intro, tanaka_portfolio_answer, tanaka_retail_reply, unregistered_presentation_reason,
 )
-from follow_up_policy import load_business_policy, parse_timestamp
+from follow_up_policy import (
+    colombian_holidays, holiday_reply_guard, is_operating_holiday, is_operating_now,
+    load_business_policy, parse_timestamp, reopening_text,
+)
 from human_support import human_handoffs_enabled
 from observability import current_trace, operational_event, update_trace
 from tanaka_checkout import (
@@ -441,7 +444,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     handoff_context = (remembered_data.get("_human_context") or {}) if len(active_history) == len(history) else {}
     remembered_order = compact_order_summary(recent_turns)
     if remembered_order == "Sin productos confirmados todavía" and len(active_history) == len(history):
-        remembered_order = state_record.get("order_summary") or remembered_order
+        previous_summary = state_record.get("order_summary") or ""
+        if previous_summary and not previous_summary.startswith(("[Archivo/", "[Imagen enviada")):
+            remembered_order = previous_summary
     control_version = current_trace().get("crm_control_version", state_record.get("crm_control_version"))
     memory_fence = {"control_version": control_version} if type(control_version) is int else {}
     snapshot = remembered_data.get("_tanaka_checkout") if tanaka and not is_image else None
@@ -461,9 +466,12 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     colombia_time = colombia_now.strftime("%A %Y-%m-%d, %H:%M")
     policy = load_business_policy(config.BUSINESS_ID)
     local = colombia_now.astimezone(policy.timezone)
-    hours = policy.operating_hours
     notice = policy.closed_reply_notice
-    closed = local.weekday() not in hours.days or not hours.start <= local.time() < hours.end
+    holiday = is_operating_holiday(local.date(), policy)
+    closed = not is_operating_now(local, policy)
+    opening = reopening_text(local, policy) if closed else ""
+    if holiday:
+        notice = f"Hoy es festivo en Colombia. La atención del equipo se reanuda el {opening}"
     if notice and closed:
         already_notified = any(
             row.get("role") == "model" and notice in str(row.get("content") or "")
@@ -488,7 +496,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         return BotTurn(reply, [], follow_up_message="", handoff_requested=True, handoff_reason=reason)
 
     def with_hours(reply):
-        return f"{reply.rstrip()}\n\n{notice}" if reply and notice else reply
+        guarded = holiday_reply_guard(reply, local, policy)
+        return f"{guarded.rstrip()}\n\n{notice}" if guarded and notice and guarded == reply else guarded
 
     ad_topic = current_trace().get("ad_topic")
     primary_catalog = policy.primary_catalog_id
@@ -624,6 +633,16 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                               reply_to=current_trace().get("reply_to_message_id"))
     if promotion:
         system_instruction_with_files += "\n\n" + promotion
+    if policy.timezone.key == "America/Bogota":
+        holidays = sorted(day for year in (local.year, local.year + 1) for day in colombian_holidays(year)
+                          if day >= local.date())
+        system_instruction_with_files += (
+            "\nCalendario operativo oficial del negocio: " + ("cerrado ahora" if closed else "abierto ahora")
+            + (f". Próxima apertura: {opening}" if opening else "")
+            + ". Festivos nacionales en que no debes ofrecer recogida, despacho, ni visitas: "
+            + ", ".join(day.isoformat() for day in holidays)
+            + ". Confirma la fecha si hay ambigüedad. El bot sí puede conversar y tomar datos en festivos."
+        )
     escalation_guidance = (
         """- Una presentación que no aparece en la fuente aprobada significa información
       pendiente de validar, no producto inexistente o agotado. Nunca inventes su
@@ -770,6 +789,12 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if tanaka and not is_image and tanaka_cali_question(text):
             return BotTurn("Estamos en Cali, ¿y tú?", [], follow_up_message="")
         if not is_image and policy.storefront and asks_storefront(text):
+            if closed:
+                reason = "Hoy es festivo y la bodega está cerrada" if holiday else "La bodega está cerrada en este momento"
+                return BotTurn(
+                    f"Estamos en {policy.storefront}. {reason}. Abrimos el {opening} ¿Qué fecha te conviene?",
+                    [], follow_up_message="",
+                )
             reply = f"Estamos en {policy.storefront}. Puedes recoger tu pedido aquí 😊"
             if tanaka and can_close_catalog_reply:
                 reply = f"Estamos en {policy.storefront}. ¿Te gustaría recoger tu pedido aquí?"

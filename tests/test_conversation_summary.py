@@ -45,6 +45,19 @@ def test_handoff_summary_includes_order_and_preserved_data():
     assert "**Incidente operativo:** ninguno registrado" in summary
 
 
+def test_visual_order_summary_uses_catalog_match_and_customer_quantity_before_handoff():
+    photo = {"role": "user", "content": "[Archivo/image] 2 de estos", "metadata": {"photo_triage": {
+        "kind": "known_product", "product_name": "Pan de Yuca Fit con Cúrcuma y Chía x 10 und",
+    }}}
+    messages = [photo, {"role": "user", "content": "Asesor"}]
+    assert compact_order_summary(messages) == (
+        "2 × Pan de Yuca Fit con Cúrcuma y Chía x 10 und — Pendiente de confirmar entrega y liquidar"
+    )
+    assert compact_order_summary([{**photo, "metadata": {}}]) == "Sin productos confirmados todavía"
+    assert compact_order_summary([{**photo, "content": "[Archivo/image] ¿2 de estos?"}]) == "Sin productos confirmados todavía"
+    assert compact_order_summary([*messages, {"role": "user", "content": "Cancela mi pedido"}]) == "Sin productos confirmados todavía"
+
+
 def test_handoff_summary_surfaces_latest_technical_incident():
     messages = [
         {"role": "system", "content": "ERROR enviando archivos: catalogo_pdf. Detalle técnico: timeout"},

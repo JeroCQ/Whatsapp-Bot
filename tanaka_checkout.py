@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from black_week import END, START
+from crm.crm_service.visual_order import visual_order_line
 from follow_up_policy import parse_timestamp
 
 
@@ -441,7 +442,7 @@ def checkout_snapshot_was_changed(snapshot, instruction, *, history=(), current_
         if type(row.get("id")) is not int or row["id"] <= value.anchor_id:
             continue
         role, meta = row.get("role"), row.get("metadata") or {}
-        if role == "user" and changes_order(row.get("content")):
+        if role == "user" and (visual_order_line(row) or changes_order(row.get("content"))):
             return True
         if role == "asesor" and meta.get("delivery_status") in {"accepted", "sent", "delivered", "read"} and changes_order(row.get("content")):
             return True
