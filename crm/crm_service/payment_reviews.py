@@ -186,10 +186,14 @@ def confirmed_evidence(value: Any, receipt_id: int, decision: str) -> dict[str, 
         raise ValueError("payment_review_notice_invalid")
     evidence = {"source_message_id": receipt_id, "status": decision, "notice_status": notice}
     revision, amount = value.get("checkout_revision"), value.get("amount_cop")
-    if revision is not None or amount is not None:
-        if not isinstance(revision, str) or not revision or type(amount) is not int or amount <= 0:
+    if amount is not None:
+        if decision != "verified" or type(amount) is not int or not 0 < amount <= 2_000_000_000:
+            raise ValueError("payment_review_amount_invalid")
+        evidence["amount_cop"] = amount
+    if revision is not None:
+        if not isinstance(revision, str) or not revision or amount is None:
             raise ValueError("payment_review_checkout_evidence_invalid")
-        evidence.update(checkout_revision=revision, amount_cop=amount)
+        evidence["checkout_revision"] = revision
     return evidence
 
 
@@ -213,7 +217,10 @@ def project_confirmed_review(session: Session, business: str, phone: str, receip
                 or not isinstance(content, str) or len(content) > 1000
                 or not isinstance(data, dict) or data.get("source") != source or data.get("business_id") != business):
             raise ValueError("payment_review_log_invalid")
-        confirmed_evidence(data.get("payment_review"), receipt_id, decision)
+        log_evidence = confirmed_evidence(data.get("payment_review"), receipt_id, decision)
+        if field == "review_message" and any(log_evidence.get(key) != evidence.get(key)
+                                             for key in ("checkout_revision", "amount_cop")):
+            raise ValueError("payment_review_log_amount_mismatch")
         session.execute(insert(SourceMessage.__table__).values(
             business_id=business, phone_number=phone, source_id=source_id, event_key=key,
             role="system", content=content, created_at=at, metadata=data,

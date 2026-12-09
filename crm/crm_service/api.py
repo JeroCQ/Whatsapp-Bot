@@ -473,8 +473,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(409, "payment_amount_does_not_match_order")
         gateway = bot_gateway(principal, business_id)
         try:
-            amount = {"amount_cop": body.amount_cop, "checkout_revision": quote["revision"]} if (
-                body.decision == "verified" and quote and quote.get("method") != "cash") else {}
+            amount = {}
+            if body.decision == "verified" and body.amount_cop is not None:
+                amount["amount_cop"] = body.amount_cop
+                if quote and quote.get("method") != "cash":
+                    amount["checkout_revision"] = quote["revision"]
             result = gateway.payment_review(phone_number, source_message_id, body.decision, principal.profile, **amount)
         except BotGatewayError as error:
             if error.ambiguous:
@@ -487,6 +490,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 conversation(session, principal, business_id, phone_number)
                 review = project_confirmed_review(session, business_id, phone_number, source_message_id,
                                                   body.decision, result)
+                if amount and review.get("amount_cop") != body.amount_cop:
+                    raise ValueError("payment_review_amount_mismatch")
                 audit(session, principal, business_id, phone_number, "crm.payment_review",
                       {"source_message_id": source_message_id, "status": body.decision, **amount})
         except ValueError:

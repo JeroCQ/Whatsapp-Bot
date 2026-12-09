@@ -131,8 +131,10 @@ class BotGateway:
     def payment_review(self, phone: str, source_message_id: int, decision: str, actor: str, *,
                        amount_cop: int | None = None, checkout_revision: str | None = None) -> dict[str, Any]:
         body = {"decision": decision, "actor": actor}
-        if amount_cop is not None and checkout_revision is not None:
-            body.update(amount_cop=amount_cop, checkout_revision=checkout_revision)
+        if amount_cop is not None:
+            body["amount_cop"] = amount_cop
+        if checkout_revision is not None:
+            body["checkout_revision"] = checkout_revision
         return self._request(
             "POST", f"{self._conversation_path(phone)}/payment-reviews/{source_message_id}",
             body=body,
