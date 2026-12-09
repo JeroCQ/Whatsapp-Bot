@@ -12,6 +12,8 @@ ACTIONS = {ORDER_BUTTON: "order", SUBSCRIBE_BUTTON: "granted", UNSUBSCRIBE_BUTTO
 TANAKA_ACTIONS = {
     **ACTIONS,
     "Seguir recibiendo promos": "granted",
+    "Sí, quiero más promos": "granted",
+    "Si, quiero más promos": "granted",
     "Prefiero perder promos": "revoked",
 }
 

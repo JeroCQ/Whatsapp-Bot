@@ -15,6 +15,7 @@ from fastapi import BackgroundTasks, HTTPException
 from black_week import (
     COLOMBIA, END, ORDER_BUTTON, ORDER_MESSAGE, SUBSCRIBE_BUTTON, UNSUBSCRIBE_BUTTON, VERSION, order_context,
 )
+from commercial_intents import ad_topic
 from webhook_utils import resolve_whatsapp_sender, valid_whatsapp_sender, whatsapp_destination_matches
 
 TANAKA = "1279018015292550"
@@ -32,6 +33,7 @@ def run_webhook(monkeypatch, *, label, business="velvet", channel=VELVET, destin
     receive.decorator_list = []
     store = Mock()
     archive = Mock()
+    button_event = Mock()
     dispatch = Mock()
     monkeypatch.setitem(sys.modules, "central_runtime_client", SimpleNamespace(migration_frozen=lambda: False))
     monkeypatch.setitem(sys.modules, "database", SimpleNamespace(
@@ -39,6 +41,7 @@ def run_webhook(monkeypatch, *, label, business="velvet", channel=VELVET, destin
         promotion_question_exists=lambda *_: False,
         store_promotion_answer=store,
         store_campaign_exposure=archive,
+        store_campaign_button=button_event,
     ))
     namespace = {
         "Request": object, "BackgroundTasks": BackgroundTasks, "HTTPException": HTTPException,
@@ -48,6 +51,7 @@ def run_webhook(monkeypatch, *, label, business="velvet", channel=VELVET, destin
         "ControlError": RuntimeError, "WHATSAPP_MEDIA_TYPES": set(),
         "resolve_whatsapp_sender": resolve_whatsapp_sender, "valid_whatsapp_sender": valid_whatsapp_sender,
         "whatsapp_destination_matches": whatsapp_destination_matches,
+        "ad_topic": ad_topic,
         "parse_timestamp": lambda value: datetime.fromtimestamp(int(value), timezone.utc),
         "get_control_store": lambda: SimpleNamespace(get_control=lambda _: {"version": 7}),
         "get_or_create_customer_state": Mock(), "record_customer_activity": Mock(),
@@ -76,7 +80,21 @@ def run_webhook(monkeypatch, *, label, business="velvet", channel=VELVET, destin
     signature = hmac.new(b"synthetic", raw, hashlib.sha256).hexdigest() if signed else "invalid"
     request = SimpleNamespace(body=body, json=json_payload, headers={"x-hub-signature-256": "sha256=" + signature})
     response = asyncio.run(namespace["receive_webhook"](request, BackgroundTasks()))
+    if button_event.called:
+        assert button_event.call_args.args[:3] == (CONTACT, "wamid.incoming", "wamid.template")
+        assert button_event.call_args.args[4:6] == (label, label)
     return response, dispatch, store, archive
+
+
+def test_tanaka_reminder_records_a_real_template_opt_in(monkeypatch):
+    label = "Sí, quiero más promos"
+    response, dispatch, store, archive = run_webhook(
+        monkeypatch, label=label, business="tanaka", channel=TANAKA, destination=TANAKA,
+    )
+    assert response["accepted"] == 1
+    assert store.call_args.args[3:] == ("granted", "wamid.template", label)
+    archive.assert_called_once()
+    dispatch.assert_not_called()
 
 
 def test_order_keeps_scope_and_uses_the_existing_incoming_queue(monkeypatch):
