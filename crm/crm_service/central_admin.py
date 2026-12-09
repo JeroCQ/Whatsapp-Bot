@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import and_, delete, func, or_, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -25,6 +25,7 @@ from crm_service.models import (
 from crm_service.security import Actor, decode_cursor, encode_cursor
 from crm_service.settings import Settings
 from crm_service.sync import lock_id
+from crm_service.template_audience import TemplateAudience, template_audience_phones
 
 
 def digest(value: dict[str, Any]) -> str:
@@ -181,6 +182,26 @@ def create_admin_router(settings: Settings, actor_dependency: Callable[..., Acto
         return {**values, "date_from": since, "date_to": through, "activated_at": cursor.value.get("activated_at") if cursor else None,
                 "usage": usage_metrics(session, business_id, start, end),
                 "handoffs": handoff_metrics(session, business_id, start, end)}
+
+    @router.get("/template-audience")
+    def template_audience(
+        business_id: BusinessId, audience: TemplateAudience,
+        principal: Annotated[Actor, Depends(admin)], session: Annotated[Session, Depends(db_dependency)],
+    ) -> Response:
+        principal.authorize(business_id)
+        business = settings.businesses.get(business_id)
+        if business is None:
+            raise HTTPException(404, "Negocio no configurado.")
+        if audience != "all" and (
+            not business.channel_id or business_id not in settings.promotion_consent_businesses
+        ):
+            raise HTTPException(409, "El consentimiento promocional de este negocio todavía no está sincronizado.")
+        phones = template_audience_phones(session, business_id, business.channel_id, audience)
+        return Response("\n".join(["phone_plain", *phones, ""]), media_type="text/csv", headers={
+            "Content-Disposition": f'attachment; filename="meta-{business_id}-{audience}.csv"',
+            "Cache-Control": "no-store, private",
+            "X-Contact-Count": str(len(phones)),
+        })
 
     @router.get("/usage")
     def usage(session: Annotated[Session, Depends(db_dependency)], business_id: BusinessId | None = None,
