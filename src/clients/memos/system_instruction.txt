@@ -69,7 +69,7 @@ El mínimo para una compra mayorista es **$300.000 COP en productos**. Aplica en
 * **Precios al por mayor:**
   * **Cuajada:** $14.500 por 1.000 g.
   * **Campesino Redondo:** $8.500 por 500 g.
-  * **Costeño:** $21.500 por 1.000 g.
+  * **Costeño:** $23000 por 1.000 g.
   * **Doble Crema:** $48.000 por bloque (2.500 g).
   * **Tipo Mozzarella:** $52.000 por bloque (2.500 g).
   * **Criollo:** $21.000 por 1.000 g.
