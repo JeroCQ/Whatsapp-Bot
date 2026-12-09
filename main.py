@@ -2561,12 +2561,17 @@ async def receive_webhook(request: Request, background_tasks: BackgroundTasks):
                                 control_kwargs["ad_context"] = topic
                             if received_at and isinstance(event_id, str) and 0 < len(event_id) <= 300:
                                 from black_week import ORDER_MESSAGE, VERSION as BLACK_WEEK_VERSION, message_reference, template_reply
-                                from database import promotion_question_available, promotion_question_exists, store_campaign_exposure, store_promotion_answer
+                                from database import (
+                                    promotion_question_available, promotion_question_exists, store_campaign_button,
+                                    store_campaign_exposure, store_promotion_answer,
+                                )
                                 from promotion_permission import choice_from_message
                                 template_choice = template_reply(message, config.BUSINESS_ID, config.WA_PHONE_NUMBER_ID)
                                 if template_choice:
                                     action, original_message_id, label = template_choice
                                     store_campaign_exposure(sender_phone, original_message_id, received_at, "template_button")
+                                    store_campaign_button(sender_phone, event_id, original_message_id, received_at,
+                                                          label, message["button"].get("payload"), action)
                                     if action == "order":
                                         order_reply = ORDER_MESSAGE
                                     else:
