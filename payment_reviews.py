@@ -76,20 +76,25 @@ def mark_review(storage, business, phone, source_id, decision, actor, *, amount_
     data = {"status": decision, "actor": actor}
     if decision == "verified":
         data["notice_status"] = "queued"
-        if amount_cop is not None or checkout_revision is not None:
+        if amount_cop is not None:
+            if type(amount_cop) is not int or not 0 < amount_cop <= 2_000_000_000:
+                raise PaymentReviewError("invalid_payment_amount", 422)
+            data["amount_cop"] = amount_cop
+        if checkout_revision is not None:
             states = storage.table("conversation_states").select("customer_data").eq("phone_number", phone).limit(1).execute().data
             quote = (((states[0] if states else {}).get("customer_data") or {}).get("_chatty_checkout") or {})
             if (not checkout_revision or quote.get("accepted") is not True or quote.get("method") == "cash"
                     or quote.get("revision") != checkout_revision or quote.get("total_cop") != amount_cop):
                 raise PaymentReviewError("payment_amount_or_checkout_changed", 409)
-            data.update(amount_cop=amount_cop, checkout_revision=checkout_revision)
+            data["checkout_revision"] = checkout_revision
         else:
             data["order_registration_required"] = True
     review, created = _write(storage, business, phone, source_id, key, REVIEW_SOURCE, data)
     if not review:
         raise PaymentReviewError("payment_review_not_saved", 503)
     saved = review["metadata"]["payment_review"]
-    if saved["status"] != decision or (checkout_revision and saved.get("checkout_revision") != checkout_revision):
+    if (saved["status"] != decision or (checkout_revision and saved.get("checkout_revision") != checkout_revision)
+            or (decision == "verified" and amount_cop is not None and saved.get("amount_cop") != amount_cop)):
         raise PaymentReviewError("payment_review_already_decided")
     notice = None
     if decision == "verified":

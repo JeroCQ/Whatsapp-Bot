@@ -386,6 +386,23 @@ def store_campaign_exposure(phone_number, provider_id, observed_at, evidence, *,
     supabase.table("message_logs").upsert(row, on_conflict="event_key", ignore_duplicates=True).execute()
 
 
+def store_campaign_button(phone_number, inbound_id, original_id, received_at, label, payload, action):
+    from black_week import VERSION
+
+    channel = str(config.WA_PHONE_NUMBER_ID)
+    event = {
+        "source": "campaign_button", "business_id": config.BUSINESS_ID, "channel_id": channel,
+        "campaign_version": VERSION, "source_event_id": inbound_id, "original_message_id": original_id,
+        "received_at": received_at.isoformat(), "action": action, "button_label": label,
+    }
+    if isinstance(payload, str) and 0 < len(payload) <= 256 and payload.isprintable():
+        event["button_payload"] = payload
+    supabase.table("message_logs").upsert({
+        "phone_number": phone_number, "role": "system", "content": "Respuesta a plantilla registrada.",
+        "event_key": f"campaign-button:{channel}:{inbound_id}", "metadata": event,
+    }, on_conflict="event_key", ignore_duplicates=True).execute()
+
+
 def unanswered_inbound_message_ids(phone_number, current_ids=()):
     """Link a direct reply to unanswered incoming IDs; notes/follow-ups don't count."""
     try:
