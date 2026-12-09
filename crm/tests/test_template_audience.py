@@ -39,14 +39,16 @@ def test_meta_audience_filters_deduplicate_and_count_the_download():
     for audience, contacts in (
         ("granted", ["+573000000001"]),
         ("unknown", ["+573000000003"]),
-        ("all", ["+573000000001", "+573000000002", "+573000000003", "+573000000004"]),
+        ("both", ["+573000000001", "+573000000003"]),
+        ("all", ["+573000000001", "+573000000003"]),
     ):
         response = client.get("/v1/admin/template-audience", params={"business_id": "tanaka", "audience": audience})
         assert response.status_code == 200
         assert response.text == "\n".join(["phone_plain", *contacts, ""])
         assert response.headers["X-Contact-Count"] == str(len(contacts))
         assert response.headers["Cache-Control"] == "no-store, private"
-        assert response.headers["Content-Disposition"] == f'attachment; filename="meta-tanaka-{audience}.csv"'
+        selected = "both" if audience == "all" else audience
+        assert response.headers["Content-Disposition"] == f'attachment; filename="meta-tanaka-{selected}.csv"'
     query = session.execute.call_args.args[0].compile()
     assert list(query.params.values()).count("tanaka") == 2
     assert "1234" in query.params.values()
@@ -60,7 +62,7 @@ def test_audience_access_and_unsynchronized_consent_fail_before_reading_contacts
         assert result.status_code == 403
         session.execute.assert_not_called()
     client, session = api(synchronized=False)
-    assert client.get(url, params={"business_id": "tanaka", "audience": "unknown"}).status_code == 409
+    for audience in ("granted", "unknown", "both", "all"):
+        assert client.get(url, params={"business_id": "tanaka", "audience": audience}).status_code == 409
     assert client.get(url, params={"business_id": "tanaka", "audience": "denied"}).status_code == 422
     session.execute.assert_not_called()
-    assert client.get(url, params={"business_id": "tanaka", "audience": "all"}).status_code == 200

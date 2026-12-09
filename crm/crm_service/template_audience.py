@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from crm_service.models import PromotionPermission, SourceConversation
 
 
-TemplateAudience = Literal["granted", "unknown", "all"]
+TemplateAudience = Literal["granted", "unknown", "both"]
 _PHONE = re.compile(
     r"573[0-9]{9}|5760[1245678][0-9]{7}|1[2-9][0-9]{2}[2-9][0-9]{6}|34[6789][0-9]{8}"
     r"|56[2-9][0-9]{8}|58[24][0-9]{9}|5939[0-9]{8}"
@@ -47,4 +47,4 @@ def template_audience_phones(session: Session, business_id: str, sender_id: str,
         return sorted(phone for phone, (_, declined) in latest.items() if not declined)
     if audience == "unknown":
         return sorted(phones - latest.keys())
-    return sorted(phones)
+    return sorted(phone for phone in phones if phone not in latest or not latest[phone][1])
