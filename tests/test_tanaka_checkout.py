@@ -192,6 +192,10 @@ def test_verified_checkout_snapshot_reprices_only_the_unchanged_current_order():
     change = [*later, turn(6, "user", "Mejor recoger"), turn(7, "user", total)]
     assert checkout_snapshot_was_changed(snapshot, TARIFF, history=change, current_text=total)
     assert reuse_checkout_snapshot(snapshot, total, TARIFF, observed, history=change) is None
+    pictured = {"id": 3, "role": "user", "content": "[Archivo/image] 2 de estos",
+                "metadata": {"photo_triage": {"kind": "known_product",
+                                             "product_name": "Pan de Yuca Fit con Cúrcuma y Chía x 10 und"}}}
+    assert checkout_snapshot_was_changed(snapshot, TARIFF, history=[*initial, pictured], current_text=total)
 
     offer = [*later[:4], turn(5, "model", "Tiene queso. ¿Te agrego un brownie?"),
              turn(6, "user", "Sí"), turn(7, "user", total)]

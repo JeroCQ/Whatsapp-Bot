@@ -12,7 +12,8 @@ import os
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Mapping
 from zoneinfo import ZoneInfo
@@ -21,6 +22,35 @@ from zoneinfo import ZoneInfo
 _CLIENTS_ROOT = Path(__file__).resolve().parent / "src" / "clients"
 _BUSINESS_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _DEFAULT_HOURS = {"days": list(range(7)), "start": "08:00", "end": "18:00"}
+_WEEKDAYS = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
+
+
+@lru_cache(maxsize=6)
+def colombian_holidays(year: int) -> frozenset[date]:
+    """National days under Colombia's Ley 51 de 1983 and Ley 2578 de 2026."""
+    fixed = ((1, 1), (5, 1), (7, 20), (8, 7), (12, 8), (12, 25))
+    shifted = ((1, 6), (3, 19), (6, 29), (8, 15), (10, 12), (11, 1), (11, 11))
+    if year >= 2026:
+        shifted += ((7, 9),)  # Nuestra Señora del Rosario de Chiquinquirá.
+
+    # Gregorian Easter (Meeus–Jones–Butcher).
+    golden = year % 19
+    century, year_of_century = divmod(year, 100)
+    century_leaps, century_remainder = divmod(century, 4)
+    lunar = (19 * golden + century - century_leaps - (century - (century + 8) // 25 + 1) // 3 + 15) % 30
+    year_leaps, remainder = divmod(year_of_century, 4)
+    weekday = (32 + 2 * century_remainder + 2 * year_leaps - lunar - remainder) % 7
+    offset = lunar + weekday - 7 * ((golden + 11 * lunar + 22 * weekday) // 451) + 114
+    month, day = divmod(offset, 31)
+    easter = date(year, month, day + 1)
+
+    def monday(day: date) -> date:
+        return day + timedelta(days=(-day.weekday()) % 7)
+
+    movable = [monday(date(year, month, day)) for month, day in shifted]
+    movable.extend(monday(easter + timedelta(days=offset)) for offset in (39, 60, 68))
+    return frozenset([*(date(year, month, day) for month, day in fixed),
+                      easter - timedelta(days=3), easter - timedelta(days=2), *movable])
 
 
 @dataclass(frozen=True)
@@ -143,6 +173,75 @@ def _local(value: datetime, policy: BusinessPolicy) -> datetime:
     return value.replace(tzinfo=policy.timezone) if value.tzinfo is None else value.astimezone(policy.timezone)
 
 
+def is_operating_holiday(day: date, policy: BusinessPolicy) -> bool:
+    return policy.timezone.key == "America/Bogota" and day in colombian_holidays(day.year)
+
+
+def is_operating_now(now: datetime, policy: BusinessPolicy) -> bool:
+    local = _local(now, policy)
+    hours = policy.operating_hours
+    return (local.weekday() in hours.days and not is_operating_holiday(local.date(), policy)
+            and hours.start <= local.time() < hours.end)
+
+
+def next_operating_opening(now: datetime, policy: BusinessPolicy) -> datetime:
+    local = _local(now, policy)
+    for offset in range(15):
+        day = local.date() + timedelta(days=offset)
+        opening = datetime.combine(day, policy.operating_hours.start, tzinfo=policy.timezone)
+        if opening >= local and is_operating_now(opening, policy):
+            return opening
+    raise ValueError("Business calendar has no operating opening")
+
+
+def reopening_text(now: datetime, policy: BusinessPolicy) -> str:
+    opening = next_operating_opening(now, policy)
+    weekday = _WEEKDAYS[opening.weekday()]
+    hour = opening.hour % 12 or 12
+    period = "a. m." if opening.hour < 12 else "p. m."
+    return f"{weekday} {opening:%d/%m}, a las {hour}:{opening.minute:02} {period}"
+
+
+def holiday_reply_guard(reply: str, now: datetime, policy: BusinessPolicy) -> str:
+    """Keep unverified on-the-day pickup and dispatch promises out of holiday replies."""
+    local = _local(now, policy)
+    today, tomorrow = local.date(), local.date() + timedelta(days=1)
+    timing = []
+    if is_operating_holiday(today, policy):
+        timing.append(("hoy", today))
+    if is_operating_holiday(tomorrow, policy):
+        timing.append(("manana", tomorrow))
+    if not timing or not reply:
+        return reply
+
+    rejected = []
+    retained = []
+    for part in re.split(r"(?<=[.!?])\s+|\n+", reply):
+        text = unicodedata.normalize("NFKD", part).encode("ascii", "ignore").decode().lower()
+        action = re.search(r"\b(?:abiert[oa]s?|recog\w+|pasar|venir|domicilio|despach\w*|entreg\w*|envi\w*)\b", text)
+        if not action or re.search(r"\b(?:cerrad[oa]s?|festivo|no (?:abrimos|atendemos|despachamos|hay))\b", text):
+            retained.append(part)
+            continue
+        target = next((day for label, day in timing if re.search(rf"\b{label}\b", text)), None)
+        if target is None and timing[0][0] == "hoy" and re.search(
+            r"\b(?:puedes|puede|pasa|ven)\s+(?:a\s+|(?:pasar|venir)\s+a\s+)?recoger\b|"
+            r"\b(?:puedes|puede)\s+(?:pasar|venir)\s+(?:por|a)\s+.*\bbodega\b|"
+            r"\b(?:estamos|esta)\s+abiert[oa]s?\b", text
+        ) and not re.search(r"\b(?:otro dia|cuando abramos|dia habil|fecha|manana)\b", text):
+            target = today
+        if target is None:
+            retained.append(part)
+        else:
+            rejected.append(target)
+    if not rejected:
+        return reply
+    day = min(rejected)
+    label = "Hoy" if day == today else "Mañana"
+    opening = reopening_text(datetime.combine(day, time.min, tzinfo=policy.timezone), policy)
+    notice = f"{label} es festivo. El próximo horario de atención comienza el {opening} ¿Qué fecha te conviene?"
+    return "\n".join([*retained, notice]).strip()
+
+
 def _effective_hours(policy: BusinessPolicy, requires_operation: bool) -> WeeklyHours:
     if not requires_operation:
         return policy.contact_hours
@@ -156,9 +255,9 @@ def _effective_hours(policy: BusinessPolicy, requires_operation: bool) -> Weekly
 def _next_eligible(value: datetime, policy: BusinessPolicy, requires_operation: bool = False) -> datetime:
     current = _local(value, policy)
     hours = _effective_hours(policy, requires_operation)
-    for days_ahead in range(8):
+    for days_ahead in range(15):
         day = current.date() + timedelta(days=days_ahead)
-        if day.weekday() not in hours.days:
+        if day.weekday() not in hours.days or (requires_operation and is_operating_holiday(day, policy)):
             continue
         opening = datetime.combine(day, hours.start, tzinfo=policy.timezone)
         closing = datetime.combine(day, hours.end, tzinfo=policy.timezone)
@@ -181,8 +280,7 @@ def contact_window_is_open(now: datetime | None = None, *, business_id: str, env
 
 def operating_window_is_open(now: datetime | None = None, *, business_id: str, environ: Mapping | None = None) -> bool:
     policy = load_business_policy(business_id, environ)
-    current = _local(now or datetime.now(timezone.utc), policy)
-    return current.weekday() in policy.operating_hours.days and policy.operating_hours.start <= current.time() < policy.operating_hours.end
+    return is_operating_now(now or datetime.now(timezone.utc), policy)
 
 
 def message_announces_opening(message: str) -> bool:
@@ -193,7 +291,8 @@ def message_announces_opening(message: str) -> bool:
 def _next_opening_after(reference: datetime, policy: BusinessPolicy, requires_operation: bool) -> datetime:
     current = _local(reference, policy)
     hours = _effective_hours(policy, requires_operation)
-    if current.weekday() in hours.days and current.time() < hours.start:
+    if (current.weekday() in hours.days and current.time() < hours.start
+            and not (requires_operation and is_operating_holiday(current.date(), policy))):
         return datetime.combine(current.date(), hours.start, tzinfo=policy.timezone)
     tomorrow = datetime.combine(current.date() + timedelta(days=1), time.min, tzinfo=policy.timezone)
     return _next_eligible(tomorrow, policy, requires_operation)

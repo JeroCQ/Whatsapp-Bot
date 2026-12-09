@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from crm.crm_service.checkout_facts import contextual_checkout_facts
+from crm.crm_service.visual_order import visual_order_line
 
 
 _FIELD_PATTERNS = {
@@ -77,6 +78,13 @@ def compact_order_summary(messages: list[dict]) -> str:
     """Extract a short product/total summary from the latest checkout response."""
     for message in reversed(messages):
         content = str(message.get("content") or "")
+        if message.get("role") == "user" and re.search(
+            r"^(?:cancela(?:me)? (?:el|mi) pedido|no quiero (?:el|mi) pedido|ya no (?:voy a pedir|lo quiero))\b",
+            content.strip(), re.I,
+        ):
+            return "Sin productos confirmados todavía"
+        if selection := visual_order_line(message):
+            return f"{selection} — Pendiente de confirmar entrega y liquidar"
         if message.get("role") not in {"model", "asesor"} or not re.search(
             r"resumen (?:de (?:tu|la) )?(?:orden|pedido)|total(?: a pagar| a transferir| productos)?\s*:",
             content,
@@ -96,6 +104,8 @@ def compact_order_summary(messages: list[dict]) -> str:
     for message in reversed(messages):
         if message.get("role") == "user":
             content = _clean(str(message.get("content") or ""), 180)
+            if content.startswith(("[Archivo/", "[Imagen enviada")):
+                continue
             if re.search(r"\b(?:quiero|pedido|llevo|env[ií]ame|un paquete|\d+\s+\w+)", content, re.I):
                 return content
     return "Sin productos confirmados todavía"
