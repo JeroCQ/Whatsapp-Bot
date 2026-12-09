@@ -1,13 +1,38 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from commercial_intents import FollowUpPlan
 from follow_up_policy import (resolve_follow_up_schedule, load_business_policy,
-    customer_agreed_not_before, contact_window_is_open, operating_window_is_open, parse_timestamp)
+    colombian_holidays, customer_agreed_not_before, contact_window_is_open, holiday_reply_guard,
+    next_operating_opening, operating_window_is_open, parse_timestamp)
 
 TZ = ZoneInfo("America/Bogota")
+
+
+def test_colombian_holidays_include_immaculate_conception_and_all_observed_2027_dates():
+    assert sorted(day.isoformat() for day in colombian_holidays(2026) if day.month == 12) == [
+        "2026-12-08", "2026-12-25",
+    ]
+    assert sorted(day.isoformat()[5:] for day in colombian_holidays(2027)) == [
+        "01-01", "01-11", "03-22", "03-25", "03-26", "05-01", "05-10", "05-31",
+        "06-07", "07-05", "07-12", "07-20", "08-07", "08-16", "10-18", "11-01", "11-15", "12-08", "12-25",
+    ]
+    assert date(2026, 12, 9) not in colombian_holidays(2026)
+
+
+def test_holiday_closes_operations_using_bogota_date_and_blocks_pickup_promises():
+    policy = load_business_policy("tanaka", {})
+    holiday = datetime(2026, 12, 8, 15, tzinfo=timezone.utc)
+    assert not operating_window_is_open(holiday, business_id="tanaka", environ={})
+    assert contact_window_is_open(holiday, business_id="tanaka", environ={})
+    assert next_operating_opening(holiday, policy) == datetime(2026, 12, 9, 9, 30, tzinfo=TZ)
+    response = holiday_reply_guard("Puedes pasar por nuestra bodega. El producto vale $23.000.", holiday, policy)
+    assert "Puedes pasar" not in response
+    assert "$23.000" in response and "miércoles 09/12" in response
+    response = holiday_reply_guard("Podemos entregar mañana.", holiday - timedelta(days=1), policy)
+    assert response.startswith("Mañana es festivo.")
 
 
 @pytest.mark.parametrize("hour,minute", [(22, 0), (7, 30), (7, 59)])
