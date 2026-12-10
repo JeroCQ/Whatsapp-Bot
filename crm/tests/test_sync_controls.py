@@ -3,7 +3,8 @@ from dataclasses import replace
 import pytest
 from sqlalchemy import event, func, select
 
-from crm_service.models import NotificationEvent, SourceMessage, SyncCursor, SyncRequest, SyncStatus, now
+from crm_service.budget import BudgetExhausted, ReadBudget
+from crm_service.models import NotificationEvent, SourceConversation, SourceMessage, SyncCursor, SyncRequest, SyncStatus, now
 from crm_service.settings import Business, Settings
 from crm_service.sync import Synchronizer
 from crm_service.sync_jobs import consume_one
@@ -13,6 +14,69 @@ from tests.test_sync import FakeSource, data
 
 def one(settings, **changes):
     return replace(settings, businesses={"tanaka": settings.businesses["tanaka"]}, **changes)
+
+
+def test_mutable_page_loads_existing_contacts_and_saves_cursor_in_batches(settings, sessions):
+    settings = one(settings, page_size=50)
+    business = settings.businesses["tanaka"]
+    rows = [{"phone_number": f"573000{i:03d}", "name": "Cliente"} for i in range(50)]
+    source = FakeSource({"customers": rows})
+    worker = Synchronizer(settings, sessions, lambda _: source)
+    with sessions.begin() as session:
+        session.add(SyncCursor(business_id=business.id, resource="customers", value={}))
+        session.add_all([
+            SourceConversation(business_id=business.id, phone_number=item["phone_number"], customer=item)
+            for item in rows
+        ])
+
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(" ".join(statement.lower().split()))
+
+    engine = sessions.kw["bind"]
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with sessions.begin() as session:
+            worker.sweep(session, business, source, "customers", ReadBudget(settings))
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert sum("from source_conversations" in sql for sql in statements) == 1
+    assert 1 <= sum(sql.startswith("update sync_cursors") for sql in statements) <= 2
+    with sessions() as session:
+        assert session.get(SyncCursor, (business.id, "customers")).value == {
+            "after": rows[-1]["phone_number"], "complete": True,
+        }
+
+
+def test_mutable_page_resumes_after_budget_expires_mid_page(settings, sessions):
+    settings = one(settings, page_size=10, sync_max_seconds=0.05)
+    business = settings.businesses["tanaka"]
+    rows = [{"phone_number": f"573000{i:03d}", "name": "Cliente"} for i in range(3)]
+    source = FakeSource({"customers": rows})
+    clock = [0.0]
+
+    class SlowCreation(Synchronizer):
+        def conversation(self, session, business_id, phone):
+            result = super().conversation(session, business_id, phone)
+            clock[0] += 0.06
+            return result
+
+    slow = SlowCreation(settings, sessions, lambda _: source)
+    with sessions.begin() as session:
+        with pytest.raises(BudgetExhausted):
+            slow.sweep(session, business, source, "customers", ReadBudget(settings, lambda: clock[0]))
+    with sessions() as session:
+        assert session.get(SyncCursor, (business.id, "customers")).value == {
+            "after": rows[0]["phone_number"], "complete": False,
+        }
+    worker = Synchronizer(settings, sessions, lambda _: source)
+    with sessions.begin() as session:
+        worker.sweep(session, business, source, "customers", ReadBudget(settings))
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(SourceConversation)) == len(rows)
+        assert session.get(SyncCursor, (business.id, "customers")).value["complete"]
 
 
 def test_page_budget_commits_checkpoints_without_partial_baseline(settings, sessions):
