@@ -447,26 +447,43 @@ class Synchronizer:
                 cursor.value = {"complete": True, "after": after}
                 cursor.updated_at = now()
                 return
-            for item in rows:
-                budget.check()
-                if table == "handoff_deliveries" and item.get("business_id") != business.id:
-                    raise SourceFailure("source_business_mismatch")
-                phone = item.get("phone_number")
-                if after is not None and (not isinstance(phone, str) or phone <= after):
-                    raise SourceFailure("source_non_monotonic_page")
-                conv = self.conversation(session, business.id, phone)
-                if table == "customers":
-                    if conv.customer != item:
-                        conv.customer, conv.name, conv.dirty = item, str(item.get("name") or ""), True
-                elif table == "conversation_states":
-                    if conv.state != item:
-                        conv.state, conv.dirty = item, True
-                else:
-                    if conv.handoff != item:
+            budget.check()
+            phones = [
+                phone for item in rows
+                if isinstance((phone := item.get("phone_number")), str) and 0 < len(phone) <= 200
+            ]
+            existing = {row.phone_number: row for row in session.scalars(
+                select(SourceConversation).where(
+                    SourceConversation.business_id == business.id,
+                    SourceConversation.phone_number.in_(phones),
+                )
+            )}
+            page_start = after
+            try:
+                for item in rows:
+                    budget.check()
+                    if table == "handoff_deliveries" and item.get("business_id") != business.id:
+                        raise SourceFailure("source_business_mismatch")
+                    phone = item.get("phone_number")
+                    if after is not None and (not isinstance(phone, str) or phone <= after):
+                        raise SourceFailure("source_non_monotonic_page")
+                    conv = existing.get(phone) if isinstance(phone, str) else None
+                    if conv is None:
+                        conv = self.conversation(session, business.id, phone)
+                    if table == "customers":
+                        if conv.customer != item:
+                            conv.customer, conv.name, conv.dirty = item, str(item.get("name") or ""), True
+                    elif table == "conversation_states":
+                        if conv.state != item:
+                            conv.state, conv.dirty = item, True
+                    elif conv.handoff != item:
                         conv.handoff, conv.dirty = item, True
-                after = phone
-                cursor.value, cursor.updated_at = {"after": after, "complete": False}, now()
-            cursor.value, cursor.updated_at = {"after": after, "complete": False}, now()
+                    after = phone
+            finally:
+                # An exhausted budget commits the already processed part of the
+                # page. Saving inside the loop flushes once per contact lookup.
+                if after != page_start:
+                    cursor.value, cursor.updated_at = {"after": after, "complete": False}, now()
 
     def upsert_message(self, session: Session, business: str, item: dict[str, Any]) -> None:
         conversation = self.conversation(session, business, item.get("phone_number"))
