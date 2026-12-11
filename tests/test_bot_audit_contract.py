@@ -600,15 +600,39 @@ def test_prepaid_credit_handoff_remains_distinct(routed_bot, monkeypatch):
         raise ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
                                           "message": "Your prepayment credits are depleted."}})
     monkeypatch.setattr(route.module, "_call_gemini", depleted)
-    route.module.process_message_logic("57300", "Hola")
+    turn = route.module.process_message_logic("57300", "¡Hola! Quiero más información.")
     assert pauses == [("57300", "Gemini no respondió: no hay créditos prepagados")]
+    assert turn.handoff_requested and turn.handoff_reason == pauses[0][1]
+
+
+@pytest.mark.parametrize("routed_bot", ["memos", "tanaka", "velvet", "briosos"], indirect=True)
+def test_billing_rejection_marks_the_handoff_for_one_customer_acknowledgment(routed_bot, monkeypatch):
+    from google.genai.errors import ClientError
+    route, pauses = routed_bot
+    calls = []
+
+    def payment_required(*args):
+        calls.append(args)
+        raise ClientError(402, {"error": {"code": 402, "message": "PRIVATE_BILLING_BODY"}})
+
+    monkeypatch.setattr(route.module, "_call_gemini", payment_required)
+    monkeypatch.setattr(route.module, "human_handoffs_enabled", lambda *_: True)
+    monkeypatch.setattr(route.module, "get_message_logs", lambda *_, **__: [
+        {"role": "model", "content": "¿En qué te puedo ayudar?"},
+    ])
+    turn = route.module.process_message_logic("57300", "¡Hola! Quiero más información.")
+    assert len(calls) == 1
+    assert len(pauses) == 1 and "HTTP 402" in pauses[0][1]
+    assert turn.handoff_requested and turn.handoff_reason == pauses[0][1]
+    assert "asesor" in turn.response and "PRIVATE_BILLING_BODY" not in turn.response
+    assert turn.follow_up_message == ""
 
 
 @pytest.mark.parametrize("response", [None, "not JSON", "[]", '"some string"'])
 def test_invalid_model_json_hands_off_with_format_reason(routed_bot, monkeypatch, response):
     route, pauses = routed_bot
     monkeypatch.setattr(route.module, "_call_gemini", lambda *a: types.SimpleNamespace(text=response))
-    route.module.process_message_logic("57300", "Hola")
+    route.module.process_message_logic("57300", "¡Hola! Quiero más información.")
     assert pauses == [("57300", "Gemini no respondió: respuesta de Google con formato inválido")]
 
 
