@@ -1849,6 +1849,16 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
             save_message_log(sender_phone, "model", notice)
             return {"status": "reset"}
         if control["phase"] != "ai" or control["is_paused"]:
+            if control["phase"] in {"human", "waiting"} and control["is_paused"] and not effective_media_id and message_body:
+                from conversation_summary import merge_customer_facts, supplied_customer_facts
+                from database import update_conversation_memory
+
+                data = state_record.get("customer_data") or {}
+                history = get_message_logs(sender_phone, limit=30, reply_context=True)
+                saved = merge_customer_facts(data, supplied_customer_facts(history))
+                if saved != data:
+                    update_conversation_memory(sender_phone, saved, state_record.get("order_summary"),
+                                               control_version=control["version"], control_phase=control["phase"])
             operational_event("RESPONSE_SKIPPED", phone=sender_phone, stage="INBOUND",
                               reason="crm_human_control_active", result="paused",
                               control_phase=control["phase"])
@@ -2520,9 +2530,12 @@ async def receive_webhook(request: Request, background_tasks: BackgroundTasks):
                                     store_campaign_exposure(recipient, receipt["id"], seen_at, "tagged_status",
                                                             sent_at=seen_at if status == "accepted" else None)
                             try:
-                                get_control_store().ack_provider_receipt(
-                                    str(receipt.get("id") or ""), status,
+                                provider_id = str(receipt.get("id") or "")
+                                result = get_control_store().ack_provider_receipt(
+                                    provider_id, status,
                                     attempt_id=str(receipt.get("biz_opaque_callback_data") or ""))
+                                from human_send_gate import project_automatic_receipt
+                                project_automatic_receipt(config.BUSINESS_ID, provider_id, result, save_message_log)
                             except ControlError as error:
                                 if error.status_code != 404:
                                     raise
