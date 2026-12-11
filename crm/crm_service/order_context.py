@@ -184,6 +184,9 @@ def project_current_order(messages, saved, payment_review):
             state = "awaiting_payment" if {"total a pagar", "total a transferir"} & charges.keys() else "in_progress"
             earlier_ids = (prior[0]["id"],) if prior and cart_labels != original_labels else ()
             saved = _from_message(row, state, "\n".join(labels), *earlier_ids)
+            total = next((amount for label, amount in charges.items() if label.startswith("total")), None)
+            if total is not None:
+                saved["total_cop"] = int(re.sub(r"[.,]", "", total))
         else:
             saved = _from_message(row, "in_progress", "\n".join(cart))
 

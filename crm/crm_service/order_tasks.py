@@ -71,13 +71,13 @@ def project_order_task(state: dict, messages: list[dict], previous: dict) -> tup
     return [*tasks, task], task
 
 
-def register_ready_order(session: Session, crm: CRMConversation, actor: str, revision: str, reference: str) -> dict:
+def register_ready_order(session: Session, crm: CRMConversation, actor: str, revision: str, reference: str | None = None) -> dict:
     tasks = crm.classification.get("order_tasks") or []
     current = next((task for task in tasks if task["revision"] == revision), None)
     if current is None:
         raise ValueError("order_registration_not_found")
     if current["status"] in {"registered", "closed"}:
-        if current["order_reference"] != reference:
+        if reference is not None and current.get("order_reference") != reference:
             raise ValueError("order_already_registered")
         return current
     registered = {**current, "status": "registered", "order_reference": reference}

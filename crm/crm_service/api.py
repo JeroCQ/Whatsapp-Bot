@@ -255,7 +255,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         quote = checkout_quote(source.state)
         if payment_review and payment_review.get("status") == "verified" and not payment_review.get("checkout_revision"):
-            payment_review = {**payment_review, "dispatch_pending": not bool(payment_review.get("order_reference"))}
+            payment_review = {**payment_review, "dispatch_pending": not payment_review["order_registered"]}
         since = classification.get("attention_since")
         classification["waiting_seconds"] = (
             max(0, int((now() - timestamp(since)).total_seconds())) if since else 0
@@ -963,7 +963,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             extras["commercial_history"]["recent_usage"] = usage_metrics(session, business_id, present - timedelta(days=30), present, phone_number)
         messages = [serialize_message(m) for m in reversed(rows[:limit])]
         payment_review = payment_reviews(session, [(business_id, phone_number)]).get((business_id, phone_number))
-        if payment_review and payment_review["status"] == "verified" and not payment_review.get("order_reference"):
+        if payment_review and payment_review["status"] == "verified" and not payment_review["order_registered"]:
             payment_review["dispatch_pending"] = bool(session.scalar(select(dispatch_payment_clause()).where(
                 CRMConversation.business_id == business_id, CRMConversation.phone_number == phone_number,
             )))

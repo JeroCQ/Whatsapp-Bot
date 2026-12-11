@@ -14,7 +14,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from py_vapid import Vapid
 from pywebpush import WebPushException, webpush
-from sqlalchemy import DateTime, cast, select
+from sqlalchemy import DateTime, cast, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session, sessionmaker
 
 from crm_service.classification import timestamp
@@ -223,7 +224,25 @@ def notification_allowed(session: Session, event: NotificationEvent, agent: Agen
         return True
     if event.business_id == "memos" and attention_queue(crm) != routing.get("queue", "retail"):
         return False
-    return not crm.assigned_to or crm.assigned_to in (agent.profile, *routing.get("aliases", []))
+    if not crm.assigned_to or crm.assigned_to in (agent.profile, *routing.get("aliases", [])):
+        return True
+
+    # A leftover CRM assignment cannot silence a handoff with no actual owner.
+    source = session.get(SourceConversation, (event.business_id, event.phone_number))
+    state = source.state if source else {}
+    if state.get("crm_control_phase") != "waiting" or state.get("crm_control_owner"):
+        return False
+    assignment = select(Agent.profile).where(
+        cast(Agent.allowed_businesses, JSONB).contains([event.business_id]),
+        Agent.preferences["_crm_operator"]["role"].as_string() == "operator",
+        or_(Agent.profile == crm.assigned_to,
+            cast(Agent.preferences["_crm_operator"]["aliases"], JSONB).contains([crm.assigned_to])),
+    )
+    if event.business_id == "memos":
+        assignment = assignment.where(
+            func.coalesce(Agent.preferences["_crm_operator"]["queue"].as_string(), "retail") == attention_queue(crm)
+        )
+    return session.scalar(assignment.limit(1)) is None
 
 
 def send_push(subscription: dict[str, Any], payload: dict[str, Any], settings: Settings) -> int:
