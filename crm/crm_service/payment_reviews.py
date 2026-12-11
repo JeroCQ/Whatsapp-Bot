@@ -159,6 +159,7 @@ def payment_reviews(session: Session, keys: list[tuple[str, str]]) -> dict[tuple
         select(*partition, receipt.source_id,
                func.coalesce(latest.c.status, "pending").label("status"), latest.c.notice, order_reference.label("order_reference"),
                latest.c.checkout_revision, latest.c.amount_cop,
+               receipt.message_metadata["photo_triage"]["receipt_amount_cop"].label("suggested_amount_cop"),
                func.count().filter(pending).over(partition_by=partition).label("pending_count"),
                func.row_number().over(partition_by=partition, order_by=(pending.desc(),
                    and_(latest.c.status == "verified", order_reference.is_(None)).desc().nulls_last(),
@@ -172,6 +173,8 @@ def payment_reviews(session: Session, keys: list[tuple[str, str]]) -> dict[tuple
             "notice_status": row.notice if row.notice in NOTICE_STATUSES else None,
             "order_reference": row.order_reference,
             "checkout_revision": row.checkout_revision, "amount_cop": row.amount_cop,
+            "suggested_amount_cop": row.suggested_amount_cop if row.status == "pending"
+            and type(row.suggested_amount_cop) is int and 0 < row.suggested_amount_cop <= 2_000_000_000 else None,
         }
         for row in session.execute(select(ranked).where(ranked.c.rank == 1))
     }
