@@ -99,4 +99,5 @@ def latest_analysis(session, business, phone):
         CustomerAnalysis.business_id == business, CustomerAnalysis.phone_number == phone,
         CustomerAnalysis.status == "done",
     ).order_by(CustomerAnalysis.released_at.desc()).limit(1))
-    return {**(verified.result if verified else {}), "status": row.status, "released_at": row.released_at.isoformat()}
+    return {**(verified.result if verified else {}), "status": row.status, "released_at": row.released_at.isoformat(),
+            "review_required": row.status == "failed" and (row.result or {}).get("reason") != "superseded_by_return"}
