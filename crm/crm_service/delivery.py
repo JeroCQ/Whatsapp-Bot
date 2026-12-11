@@ -167,7 +167,10 @@ def project_message(session: Session, row: SourceMessage) -> None:
         row.command_id = command
     if provider and (not row.provider_message_id or row.provider_message_id == provider):
         row.provider_message_id = provider
-    row.delivery_status = merge_status(row.delivery_status, status(metadata.get("delivery_status")))
+    observed = status(metadata.get("delivery_status"))
+    if observed is None and row.role == "model" and row.provider_message_id:
+        observed = "accepted"
+    row.delivery_status = merge_status(row.delivery_status, observed)
     if previous != (row.delivery_status, row.command_id, row.provider_message_id):
         _revision(session, row)
     session.flush()

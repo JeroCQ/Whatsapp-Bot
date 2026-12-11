@@ -138,6 +138,18 @@ def test_receipt_before_original_stays_pending_and_gets_fresh_crm_revision(setti
         assert session.get(DeliveryReceipt, ("tanaka", 50)).matched_source_id == 1
 
 
+def test_automatic_receipt_updates_only_the_matching_outbound_message(settings, sessions):
+    upsert(settings, sessions,
+           source(1, "model", metadata={"source": "bot_response", "source_event_id": "wamid.inbound",
+                                        "provider_message_id": "wamid.reply"}),
+           source(2, "model", metadata={"source": "bot_response", "source_event_id": "wamid.inbound",
+                                        "provider_message_id": "wamid.file"}),
+           receipt(3, "read", command="", provider="wamid.reply"))
+    with sessions() as session:
+        assert session.get(SourceMessage, ("tanaka", 1)).delivery_status == "read"
+        assert session.get(SourceMessage, ("tanaka", 2)).delivery_status == "accepted"
+
+
 def test_old_message_outside_latest_page_updates_without_history_sweep(settings, sessions):
     upsert(
         settings,

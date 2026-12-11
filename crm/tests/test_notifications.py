@@ -7,8 +7,8 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from crm_service.models import Agent, NotificationEvent, PushDelivery, PushSubscription, now
-from crm_service.notifications import dispatch, endpoint_hash, push_config, send_push, vapid_identity
+from crm_service.models import Agent, CRMConversation, NotificationEvent, PushDelivery, PushSubscription, SourceConversation, now
+from crm_service.notifications import dispatch, endpoint_hash, notification_allowed, push_config, send_push, vapid_identity
 from crm_service.sync import Synchronizer
 from tests.test_sync import FakeSource, data
 
@@ -84,6 +84,37 @@ def test_new_subscription_does_not_replay_old_events(notifications_settings, ses
     with sessions.begin() as session:
         session.get(PushSubscription, sub_id).created_at = now() + timedelta(minutes=1)
     assert dispatch(notifications_settings, sessions, lambda *_: pytest.fail("must not replay")) == 0
+
+
+@pytest.mark.parametrize("business, phase, owner, live_assignment, queue, expected", [
+    ("tanaka", "waiting", None, False, "retail", True),
+    ("tanaka", "waiting", None, True, "retail", False),
+    ("tanaka", "human", "other", False, "retail", False),
+    ("memos", "waiting", None, False, "wholesale", False),
+    ("memos", "waiting", None, False, "retail", True),
+])
+def test_stale_assignment_cannot_silence_an_unowned_waiting_handoff(
+        sessions, business, phase, owner, live_assignment, queue, expected):
+    phone = "573001"
+    routing = {"_crm_operator": {"role": "operator", "queue": "retail"}}
+    with sessions.begin() as session:
+        agent = Agent(profile="current", allowed_businesses=[business], preferences=routing)
+        session.add(agent)
+        if live_assignment:
+            session.add(Agent(profile="assigned", allowed_businesses=[business],
+                              preferences={"_crm_operator": {"role": "operator", "aliases": ["legacy"]}}))
+        session.add(SourceConversation(business_id=business, phone_number=phone, handoff={},
+                                       state={"crm_control_phase": phase, "crm_control_owner": owner}))
+        session.flush()
+        session.add(CRMConversation(business_id=business, phone_number=phone, assigned_to="legacy",
+                                    bucket="awaiting_human", sort_key="test", transition=1, classification={
+                                        "in_human_inbox": True, "attention_queue": queue,
+                                        "notification_events": {"1": {"kind": "handoff"}},
+                                    }))
+        session.flush()
+        event = NotificationEvent(business_id=business, phone_number=phone, transition=1,
+                                  link="/chats", created_at=now())
+        assert notification_allowed(session, event, agent, "web_push") is expected
 
 
 def test_failed_push_is_deferred(notifications_settings, sessions):
