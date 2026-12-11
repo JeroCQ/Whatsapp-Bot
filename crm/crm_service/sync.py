@@ -661,7 +661,13 @@ class Synchronizer:
                               with_for_update=True, populate_existing=True)
             result = classify(source.state, messages, source.handoff, now(), warnings,
                               previous=row.classification if row else None)
-            facts = contextual_checkout_facts(messages)
+            previous_facts = row.classification.get("checkout_customer_facts", {}) if row else {}
+            reset_id = max((m["id"] for m in messages if m["role"] == "system"
+                            and m["metadata"].get("source") == "crm_reset"), default=0)
+            facts = {name: fact for name, fact in previous_facts.items() if (fact.get("message_id") or 0) > reset_id}
+            for name, fact in contextual_checkout_facts(messages).items():
+                if (fact.get("message_id") or 0) >= (facts.get(name, {}).get("message_id") or 0):
+                    facts[name] = fact
             if facts:
                 result["checkout_customer_facts"] = facts
             if business.id in self.settings.customer_insights_businesses:
