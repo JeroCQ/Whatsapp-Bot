@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import uuid
 from contextlib import contextmanager
 
@@ -10,6 +11,26 @@ import requests
 from human_support import uses_crm
 from observability import current_trace, update_trace
 from provider_errors import ProviderError
+
+
+def project_automatic_receipt(business_id, provider_id, outcome, save_log):
+    """Append an idempotent fact only for a settled, known automatic attempt."""
+    if not isinstance(outcome, dict):
+        return
+    command = outcome.get("command_id")
+    control = outcome.get("control") or {}
+    status = outcome.get("status")
+    phone = control.get("phone_number")
+    if (not isinstance(command, str) or not re.fullmatch(r"(?:auto-[0-9a-f]{32}|handoff-ack-[0-9a-f]{64})", command)
+            or control.get("business_id") != business_id or not phone or not provider_id
+            or outcome.get("provider_message_id") != provider_id or status not in {"accepted", "delivered", "read", "failed"}):
+        return
+    # Automatic logs use the inbound event ID as command_id. Match the receipt
+    # by Meta's outbound ID so attachments from the same turn stay distinct.
+    save_log(phone, "system", f"DELIVERY_STATUS: {status}", metadata={
+        "business_id": business_id, "source": "crm_delivery", "source_event_id": "", "command_id": "",
+        "delivery_status": status, "provider_message_id": provider_id,
+    }, event_key=f"crm-auto-delivery:{business_id}:{command}:{status}")
 
 
 @contextmanager

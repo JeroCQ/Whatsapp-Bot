@@ -455,7 +455,8 @@ def update_follow_up_preferences(phone_number, values):
         supabase.table("conversation_states").update(allowed).eq("phone_number", phone_number).execute()
 
 
-def update_conversation_memory(phone_number: str, customer_data: dict, order_summary: str, *, control_version=None):
+def update_conversation_memory(phone_number: str, customer_data: dict, order_summary: str, *, control_version=None,
+                               control_phase="ai"):
     """Persist checkout facts so they survive context windows and handoffs."""
     try:
         query = supabase.table("conversation_states").update({
@@ -463,7 +464,8 @@ def update_conversation_memory(phone_number: str, customer_data: dict, order_sum
             "order_summary": order_summary or None,
         }).eq("phone_number", phone_number)
         if type(control_version) is int:
-            query = query.eq("crm_control_version", control_version).eq("crm_control_phase", "ai").eq("is_paused", False)
+            query = query.eq("crm_control_version", control_version).eq("crm_control_phase", control_phase).eq(
+                "is_paused", control_phase != "ai")
         query.execute()
     except Exception as e:
         print(f"[MEMORY WARN] No se pudo guardar memoria estructurada: {e}")

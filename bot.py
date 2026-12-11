@@ -36,6 +36,7 @@ from receipt_checkout import ACKNOWLEDGEMENT, last_receipt_collection, remaining
 from velvet_pricing import VelvetCheckout, quote_velvet_checkout
 from memos_pricing import quote_memos
 from conversation_summary import compact_order_summary, merge_customer_facts, supplied_customer_facts
+from crm.crm_service.checkout_facts import requested_service_date
 from gemini_errors import (
     GeminiResponseError,
     gemini_error_status_code,
@@ -455,6 +456,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     colombia_time = colombia_now.strftime("%A %Y-%m-%d, %H:%M")
     policy = load_business_policy(config.BUSINESS_ID)
     local = colombia_now.astimezone(policy.timezone)
+    requested_day = requested_service_date(text, current_trace().get("received_at") or local) if not is_image else None
     notice = policy.closed_reply_notice
     holiday = is_operating_holiday(local.date(), policy)
     closed = not is_operating_now(local, policy)
@@ -775,6 +777,15 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             return BotTurn(replies[payment_status], [], follow_up_message="")
         if opening_without_context and not is_image and is_simple_greeting(text):
             return BotTurn(f"¡Hola! 😊 {purchase_type_question}", [])
+        if requested_day and requested_day >= local.date() and (
+            requested_day.weekday() not in policy.operating_hours.days or is_operating_holiday(requested_day, policy)
+            or (requested_day == local.date() and closed)
+        ):
+            check_at = local if requested_day == local.date() else datetime.combine(requested_day, datetime.min.time(), policy.timezone)
+            next_open = reopening_text(check_at, policy)
+            return BotTurn(f"El {requested_day:%d/%m} no tenemos atención en ese horario. "
+                           f"El próximo horario empieza el {next_open}. ¿Qué otra fecha te conviene?",
+                           [], follow_up_message="")
         if tanaka and not is_image and tanaka_cali_question(text):
             return BotTurn("Estamos en Cali, ¿y tú?", [], follow_up_message="")
         if not is_image and policy.storefront and asks_storefront(text):
