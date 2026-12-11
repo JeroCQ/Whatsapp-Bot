@@ -1798,7 +1798,7 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
             metadata["ad_topic"] = current_trace()["ad_topic"]
         save_message_log(sender_phone, "user", incoming_text, metadata=metadata)
     if photo:
-        update_trace(photo_triage=photo)
+        update_trace(photo_triage={key: value for key, value in photo.items() if key != "receipt_amount_cop"})
 
     preferences = follow_up_preference_patch(message_body or "", state_record)
     agreed_date = customer_agreed_not_before(message_body or "", customer_message_received_at,
