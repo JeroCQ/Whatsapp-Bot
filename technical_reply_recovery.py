@@ -1,9 +1,11 @@
-"""One-shot reply recovery for the selected December 8 CRM incident cases."""
+"""One-shot reply recovery for explicitly selected CRM incident cases."""
 
 import hashlib
 import re
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from chatty_context import processing_scope, resolve_context
@@ -32,6 +34,23 @@ TECHNICAL_ACKS = {
     "No pude procesar tu solicitud automáticamente. Ya la remití a un asesor para que pueda ayudarte.",
     "Tuve un problema técnico y tu solicitud necesita revisión del equipo. La atención humana puede seguir pendiente.",
 }
+BILLING_REASON = gemini_handoff_reason("provider_billing", 402)
+PREPAID_REASON = "Gemini no respondió: no hay créditos prepagados"
+
+
+@dataclass(frozen=True)
+class Incident:
+    key: str
+    start: datetime
+    end: datetime
+    reasons: dict[str, set[str]]
+
+
+DEC_8 = Incident("20261208", START, END, REASONS)
+DEC_11 = Incident("20261211", datetime(2026, 12, 11, 10, 20, tzinfo=BOGOTA),
+                  datetime(2026, 12, 11, 11, 55, tzinfo=BOGOTA),
+                  {business: {BILLING_REASON} for business in ("memos", "tanaka")})
+
 MESSAGE_FIELDS = "id,phone_number,role,content,created_at,metadata"
 UNSETTLED = ["sending", "unknown"]
 ACCEPTED = ["accepted", "delivered", "read"]
@@ -106,7 +125,7 @@ def _settled_ack(attempt, handoff_id):
             and request.get("text") in TECHNICAL_ACKS and bool(attempt.get("provider_message_id")))
 
 
-def _preflight(settings, storage, store, phone, anchor):
+def _preflight(settings, storage, store, phone, anchor, *, incident=DEC_8):
     business = settings.BUSINESS_ID
     now = datetime.now(timezone.utc)
     control = store.get_control(phone)
@@ -114,7 +133,7 @@ def _preflight(settings, storage, store, phone, anchor):
         return "control_changed", None
     state = _first(storage.table("conversation_states").select("handoff_reason").eq("phone_number", phone))
     reason = (state or {}).get("handoff_reason")
-    if reason not in REASONS[business]:
+    if reason not in incident.reasons.get(business, set()):
         return "outside_incident", None
     anchor_at = parse_timestamp(anchor["created_at"])
     anchor_event = _metadata(anchor)["source_event_id"]
@@ -123,7 +142,7 @@ def _preflight(settings, storage, store, phone, anchor):
                     .eq("role", "system").eq("metadata->>source", "crm_handoff")
                     .order("created_at", desc=True).order("id", desc=True))
     marker_at = parse_timestamp((marker or {}).get("created_at"))
-    if (not marker or not anchor_at or not marker_at or not anchor_at <= marker_at < END
+    if (not marker or not anchor_at or not marker_at or not anchor_at <= marker_at < incident.end
             or _metadata(marker).get("business_id") != business
             or _metadata(marker).get("source_event_id") != handoff_id or marker["content"] != f"HANDOFF: {reason}"):
         return "handoff_changed", None
@@ -132,8 +151,8 @@ def _preflight(settings, storage, store, phone, anchor):
         return "latest_not_text", None
     latest_at = parse_timestamp(_metadata(latest).get("received_at"))
     expiry = parse_timestamp(control.get("window_expires_at"))
-    if (now.astimezone(BOGOTA).date() != START.date() or not latest_at
-            or not START <= latest_at <= now < latest_at + timedelta(hours=24)
+    if ((incident is DEC_8 and now.astimezone(BOGOTA).date() != incident.start.date()) or not latest_at
+            or not incident.start <= latest_at <= now < latest_at + timedelta(hours=24)
             or expiry != latest_at + timedelta(hours=24)):
         return "window_unverified", None
     if _watermark(phone) != _metadata(latest)["source_event_id"]:
@@ -210,6 +229,8 @@ def _send_recovered(main, storage, store, phone, latest, received, expiry, versi
                        received_at=received.isoformat(), meta_window_expires_at=expiry.isoformat(),
                        crm_control_version=version, provider_message_id="", recovery_source_event_id=event_id):
         turn = main.process_message_logic(phone, latest["content"], log_inbound=False, business_context=context)
+        if turn and turn.handoff_reason in {BILLING_REASON, PREPAID_REASON}:
+            return "billing_rejected"
         if not _same_active_turn(storage, store, phone, latest, version):
             return "new_handoff" if store.get_control(phone).get("phase") == "waiting" else "state_changed"
         if not turn:
@@ -255,7 +276,7 @@ def _send_recovered(main, storage, store, phone, latest, received, expiry, versi
         return "sent" if response or delivered_files else "no_reply_required"
 
 
-def _recover_one(main, source_id):
+def _recover_one(main, source_id, *, incident=DEC_8, dry_run=False):
     settings = main.config
     storage = main.supabase
     business = settings.BUSINESS_ID
@@ -264,14 +285,22 @@ def _recover_one(main, source_id):
         return "source_not_verified_text"
     received_at = parse_timestamp(_metadata(anchor).get("received_at"))
     phone = anchor["phone_number"]
-    if not received_at or not START <= received_at < END or not valid_whatsapp_sender(phone):
+    if not received_at or not incident.start <= received_at < incident.end or not valid_whatsapp_sender(phone):
         return "outside_incident"
     digest = hashlib.sha256(f"{business}:{source_id}:{_metadata(anchor)['source_event_id']}".encode()).hexdigest()
-    incident_id = f"incident-20261208-{digest}"
+    incident_id = f"incident-{incident.key}-{digest}"
+    if dry_run:
+        # The normal dispatcher's "read" also reconciles control. Preview uses
+        # the read-only projection and cannot advance that state.
+        store = SimpleNamespace(get_control=lambda number: storage.rpc("crm_control_view", {
+            "p_business_id": business, "p_phone": number,
+        }).execute().data or {})
+        status, _ = _preflight(settings, storage, store, phone, anchor, incident=incident)
+        return status
     context = resolve_context(settings, business, settings.WA_PHONE_NUMBER_ID, phone, incident_id, storage.legacy)
     with phone_lock(phone), processing_scope(context):
         store = main.get_control_store()
-        status, verified = _preflight(settings, storage, store, phone, anchor)
+        status, verified = _preflight(settings, storage, store, phone, anchor, incident=incident)
         if not verified:
             return status
         control, latest, received, expiry, reason = verified
@@ -306,15 +335,34 @@ def _recover_one(main, source_id):
                 _finish(storage, incident_id, status)
 
 
-def run_selected(main, ids):
+def run_selected(main, ids, *, incident=DEC_8, dry_run=False):
     """Process only the explicitly selected incident anchors. Never retry."""
     counts = Counter()
     for source_id in ids:
         try:
-            result = _recover_one(main, source_id)
+            result = _recover_one(main, source_id, incident=incident, dry_run=dry_run)
         except Exception as exc:
             result = "preflight_failed"
             print(f"[TECHNICAL REPLY RECOVERY] id={source_id} error={type(exc).__name__}", flush=True)
         counts[result] += 1
         print(f"[TECHNICAL REPLY RECOVERY] business={main.config.BUSINESS_ID} id={source_id} result={result}", flush=True)
+        if result == "billing_rejected":
+            counts["stopped_for_billing"] += 1
+            break
     return dict(counts)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Preview or recover selected December 11 message IDs.")
+    parser.add_argument("ids", type=parse_ids)
+    parser.add_argument("--apply", action="store_true", help="Send replies after preflight. The default is read-only.")
+    args = parser.parse_args()
+    if not args.ids:
+        parser.error("Provide at least one explicit inbound source ID.")
+    import main
+
+    if not main.uses_crm(main.config) or main.config.BUSINESS_ID not in DEC_11.reasons:
+        parser.error("Use the affected business's CRM bot service.")
+    run_selected(main, args.ids, incident=DEC_11, dry_run=not args.apply)
