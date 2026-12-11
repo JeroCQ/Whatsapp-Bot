@@ -1284,16 +1284,14 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
 
         if provider_failure and is_depleted_prepaid_credits(e):
             print("[CRITICAL GEMINI] Créditos prepagados agotados; revisa facturación en AI Studio.")
-            pause_bot_for_handoff(phone, "Gemini no respondió: no hay créditos prepagados")
-            return BotTurn(
-                "En este momento no puedo procesar tu solicitud automáticamente. "
-                "Ya la remití a un asesor para que pueda ayudarte.",
-                [],
-            )
+            handoff_reason = "Gemini no respondió: no hay créditos prepagados"
 
         pause_bot_for_handoff(phone, handoff_reason)
         return BotTurn(
             "No pude procesar tu solicitud automáticamente. "
             "Ya la remití a un asesor para que pueda ayudarte.",
             [],
+            follow_up_message="",
+            handoff_requested=True,
+            handoff_reason=handoff_reason,
         )
