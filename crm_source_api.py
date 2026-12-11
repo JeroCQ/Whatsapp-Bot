@@ -154,7 +154,10 @@ def create_source_router(settings, reader_factory):
                 generate = partial(generate_return_analysis, mode=mode)
                 result = analyze_return(supabase, phone, through, generate, after_id, mode=mode)
             return {"business_id": business_id, "phone_number": phone, "result": result}
-        except Exception:
+        except Exception as error:
+            from gemini_errors import gemini_failure_category
+            if gemini_failure_category(error) in {"provider_billing", "prepaid_credits_depleted"}:
+                raise HTTPException(402, "Customer analysis provider billing rejected") from None
             raise HTTPException(503, "Customer analysis unavailable") from None
 
     @router.get("/internal/crm/v1/businesses/{business_id}/source/{table}")
