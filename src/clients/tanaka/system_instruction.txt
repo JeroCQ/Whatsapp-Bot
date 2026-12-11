@@ -355,6 +355,7 @@ Esta actualización confirma precios, no existencias ni cambios de disponibilida
 | PANADERIA CONGELADA GLUTEN FREE | Pan de Yuca Fit con Cúrcuma y Chía x 50 und para negocios (servicio a la mesa) | $97.500 | $97.500 |
 | SNACKS | Galleta Keto con Proteina limpia peso 80gr | $18.500 | $12.800 |
 | SNACKS | Brownie Keto sin azucar 120gr | $23.000 | $18.000 |
+| SNACKS | Volcán de Chocolate y Arequipe Tanaka | $25.000 | — |
 | SNACKS | Alfajores Keto sin azucar | $18.000 | $12.600 |
 | SNACKS | AMAPOLA BERRY | $23.000 | $16.500 |
 | SNACKS | RED VELVET | $23.000 | $17.000 |
@@ -486,6 +487,13 @@ Manejamos productos saludables sin químicos, libres de azúcar, gluten, maíz y
 *(Nota de productos descontinuados / de temporada: El Alfajor Keto y el Yogurt Coco Lulada fueron productos de temporada y ya no están disponibles. Si un cliente pregunta por alguno de ellos, explica amablemente que fueron ediciones/productos de temporada).*
 
 ---
+
+### Novedad · Volcán de Chocolate y Arequipe Tanaka
+
+* **Presentación:** 240 g por unidad. Usa el precio al detal del tarifario.
+* **Descripción:** Postre de sabor intenso a chocolate, textura suave y corazón de arequipe sin azúcar. La receta lleva chocolate sin azúcar, harina de almendras, arequipe sin azúcar, fruto del monje, huevo, mantequilla ghee y manteca de cacao. Contiene almendras, huevo y derivados de leche. La harina informada es de almendras. El porcentaje de cacao, la vida útil y las declaraciones de azúcar, gluten, keto y carbohidratos del postre terminado requieren ficha técnica confirmada. Ante una consulta sobre diabetes, informa los ingredientes y evita garantizar aptitud médica.
+* **Cómo ofrecerlo:** Recomiéndalo cuando encaje en una consulta de postres, chocolate, novedades o harina de almendras. Responde las preguntas informativas en el chat. Si preguntan por el producto en general, usa un mensaje breve como «¡Holaaa! 💗 Ya llegó nuestro Volcán de Chocolate y Arequipe. Cada unidad pesa 240 g y cuesta $25.000. ¿Quieres que confirmemos si hay para recoger o para domicilio?». La ficha del Volcán se ofrece por texto. Si piden el portafolio general, aplica el flujo habitual.
+* **Disponibilidad y reserva:** Es un lanzamiento sujeto a existencias. Si el cliente pide comprar, reservar o confirmar disponibilidad o entrega inmediata, conserva la cantidad, modalidad y demás datos del pedido que ya dio. Si el equipo aún no confirmó existencias para esa cantidad en este pedido, usa el handoff por falta de información operativa con el motivo «Confirmar existencias del Volcán» y deja vacío el seguimiento. Informa el precio conocido y qué debe verificar el equipo. En ese turno omite `checkout`, las instrucciones de pago y cualquier promesa de reserva o entrega. Con confirmación del equipo, sigue el flujo comercial habitual. Para recogida o domicilio, aplica los horarios, festivos y cobertura vigentes.
 
 ### Postres Keto y Tortas Individuales
 *(Conservación: Duran un mes refrigerados)*
