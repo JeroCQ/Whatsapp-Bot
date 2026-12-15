@@ -514,6 +514,15 @@ def checkout_snapshot_was_changed(snapshot, instruction, *, history=(), current_
                 and changes_order(current_text))
 
 
+def checkout_selection_before_edit(snapshot):
+    """Keep the last verified selection as context without its old payment terms."""
+    try:
+        value = _CheckoutSnapshot.model_validate(snapshot)
+    except ValidationError:
+        return None
+    return value.model_dump(include={"anchor_id", "items"})
+
+
 def _usable_checkout_snapshot(snapshot, instruction, now, history, current_text, *, cart_unchanged=False):
     try:
         value = _CheckoutSnapshot.model_validate(snapshot)

@@ -10,9 +10,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Literal
 from zoneinfo import ZoneInfo
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from google import genai
 from google.genai import types
+from chatty_usage import available
 from config import config
 from checkout_payment import (
     CheckoutIntent, catalog_quote_snapshot, checkout_identity, current_catalog_quote,
@@ -61,7 +62,7 @@ from human_support import human_handoffs_enabled
 from observability import current_trace, operational_event, update_trace
 from tanaka_checkout import (
     MONEY, PRESENTATION_EXPLANATION, RetailCheckout, active_order_history, asks_order_total, asks_what_presentation_means, contains_payment_coordinates,
-    checkout_snapshot_is_current, checkout_snapshot_was_changed, delivery_only_reply, order_customer_text,
+    checkout_selection_before_edit, checkout_snapshot_is_current, checkout_snapshot_was_changed, delivery_only_reply, order_customer_text,
     quote_with_snapshot, requests_verified_payment, reuse_checkout_snapshot, safe_quote_clarification,
     selected_delivery_zone, verified_snapshot_quote,
 )
@@ -133,18 +134,34 @@ def _record_gemini_failure(error: Exception, operation: str, started_at: float, 
         "GEMINI_OPERATION_FAILED", phone=phone, stage="GEMINI", reason=category,
         result="failed", operation=operation, model=config.GEMINI_MESSAGE_MODEL,
         provider_status=status, error_type=type(error).__name__,
+        response_issue=str(error) if isinstance(error, GeminiResponseError) else None,
         duration_ms=max(0, int((time.perf_counter() - started_at) * 1000)),
     )
     return gemini_handoff_reason(category, status)
 
 
-def _parse_gemini_response(text):
+def _parse_gemini_response(response):
+    candidates = getattr(response, "candidates", None) or []
+    finish = getattr(candidates[0], "finish_reason", None) if candidates else None
+    if finish == "MAX_TOKENS":
+        raise GeminiResponseError("truncated_response")
+    text = response.text
+    if not isinstance(text, str) or not text.strip():
+        raise GeminiResponseError("empty_response")
     try:
         data = json.loads(text)
-    except (ValueError, TypeError):
+    except ValueError:
         raise GeminiResponseError("invalid_json_response") from None
     if not isinstance(data, dict):
         raise GeminiResponseError("json_response_is_not_an_object")
+    if not isinstance(data.get("response", ""), str) or type(data.get("trigger_handoff", False)) is not bool:
+        raise GeminiResponseError("invalid_reply_fields")
+    files = data.get("requested_files", [])
+    if not isinstance(files, list) or any(not isinstance(file_id, str) for file_id in files):
+        raise GeminiResponseError("invalid_reply_fields")
+    if not any(key in data for key in ("response", "requested_files", "checkout_intent", "trigger_handoff",
+                                       "missing_checkout_fields")):
+        raise GeminiResponseError("missing_reply_fields")
     return data
 
 
@@ -298,6 +315,11 @@ if not _SYSTEM_INSTRUCTION_PATH.is_file():
         f"{_SYSTEM_INSTRUCTION_PATH}"
     )
 SYSTEM_INSTRUCTION = _SYSTEM_INSTRUCTION_PATH.read_text(encoding="utf-8").strip()
+# Comments explain the approved source to its maintainers and add no customer facts.
+MODEL_INSTRUCTION = (
+    re.sub(r"<!--.*?-->\s*", "", SYSTEM_INSTRUCTION, flags=re.S)
+    if config.BUSINESS_ID == "tanaka" else SYSTEM_INSTRUCTION
+)
 
 
 _BOT_ONLY_INSTRUCTION = """
@@ -440,13 +462,23 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     control_version = current_trace().get("crm_control_version", state_record.get("crm_control_version"))
     memory_fence = {"control_version": control_version} if type(control_version) is int else {}
     snapshot = remembered_data.get("_tanaka_checkout") if tanaka and not is_image else None
+    selection_before_edit = remembered_data.get("_tanaka_selection_before_edit") if tanaka else None
     catalog_snapshot = current_catalog_quote(remembered_data.get("_catalog_checkout"), SYSTEM_INSTRUCTION,
         active_history, colombia_now) if velvet or memos else None
     if snapshot and checkout_snapshot_was_changed(snapshot, SYSTEM_INSTRUCTION, history=history, current_text=text):
+        selection_before_edit = checkout_selection_before_edit(snapshot)
         remembered_data.pop("_tanaka_checkout", None)
         remembered_data.pop("_chatty_checkout", None)
         snapshot = None
         remembered_order = "Sin productos confirmados todavía"
+    if tanaka and selection_before_edit:
+        if any(row.get("role") == "user" and row.get("id") == selection_before_edit["anchor_id"] for row in active_history):
+            remembered_data["_tanaka_selection_before_edit"] = selection_before_edit
+            lines = ", ".join(f'{item["packs"]} × {item["product"]}' for item in selection_before_edit["items"])
+            remembered_order = f"Selección anterior al cambio (pendiente de actualizar): {lines}"
+        else:
+            remembered_data.pop("_tanaka_selection_before_edit", None)
+            selection_before_edit = None
     snapshot_current = bool(snapshot) and checkout_snapshot_is_current(
         snapshot, SYSTEM_INSTRUCTION, colombia_now, history=history, current_text=text,
     )
@@ -517,7 +549,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if portfolio and not pdf_fallback else FILE_CATALOG
     )
     system_instruction_with_files = extend_system_instruction(
-        SYSTEM_INSTRUCTION, FILE_CATALOG, primary_catalog_id=primary_catalog,
+        MODEL_INSTRUCTION, FILE_CATALOG, primary_catalog_id=primary_catalog,
         photo_portfolio_pdf_fallback=pdf_fallback, offer_photo_portfolio_first=tanaka,
     )
     if not handoffs_enabled:
@@ -588,6 +620,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if not method and previous.get("revision") == revision and previous.get("accepted") is True:
             record.update(accepted=True, method=previous.get("method"))
         remembered_data["_tanaka_checkout" if tanaka else "_catalog_checkout"] = order
+        remembered_data.pop("_tanaka_selection_before_edit", None)
         remembered_data["_chatty_checkout"] = record
         if tanaka and order["destination"] == "Valle de Lili":
             remembered_data.setdefault("Ciudad", "Cali")
@@ -658,6 +691,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     quality_guidance = ""
     if tanaka:
         prompt_memory["confirmed_details_this_order"] = sorted(current_facts)
+        if selection_before_edit:
+            prompt_memory["selection_before_edit"] = selection_before_edit["items"]
         if snapshot and not has_payment_review:
             prompt_memory["previous_verified_order"] = {key: snapshot.get(key) for key in ("items", "destination", "anchor_at")}
         quality_guidance = (
@@ -820,7 +855,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 return BotTurn(f"¡Holaaa! Qué gusto tenerte por aquí 😍 {TANAKA_PRODUCTS_OFFER}", [])
             if general_products and not (full_catalog_requested or explicit_portfolio):
                 return BotTurn(f"Tenemos arepas, panadería saludable y postres sin azúcar. {TANAKA_PRODUCTS_OFFER}", [])
-        if tanaka and not is_image and is_simple_greeting(text):
+        if not is_image and is_simple_greeting(text):
             return BotTurn("¡Hola! 😊 ¿En qué te ayudo hoy?", [], follow_up_message="")
         portfolio_answer = tanaka_portfolio_answer(text, history) if tanaka and not is_image else None
         if portfolio_answer is False:
@@ -896,11 +931,22 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         )
         failure_stage = "processing"
         duration_ms = int((time.perf_counter() - started_at) * 1000)
-        print(f"[METRIC] gemini_message_logic phone={phone} duration_ms={duration_ms}")
-        
-        ai_data = _parse_gemini_response(response.text)
+        usage = available(response, "usage_metadata")
+        tokens = {}
+        for name in ("prompt_token_count", "candidates_token_count", "thoughts_token_count", "total_token_count"):
+            value = available(usage, name)
+            if type(value) is int and value >= 0:
+                tokens[name] = value
+        operational_event("GEMINI_MESSAGE_OUTPUT", phone=phone, stage="GEMINI",
+                          reason="provider_returned", result="received",
+                          model=config.GEMINI_MESSAGE_MODEL, duration_ms=duration_ms, **tokens)
+
+        ai_data = _parse_gemini_response(response)
         raw_intent = ai_data.get("checkout_intent")
-        intent = CheckoutIntent.model_validate(raw_intent) if isinstance(raw_intent, dict) else None
+        try:
+            intent = CheckoutIntent.model_validate(raw_intent) if raw_intent is not None else None
+        except ValidationError:
+            raise GeminiResponseError("invalid_checkout_intent") from None
         memo_quote = None
         catalog_reply = ""
         catalog_order = None

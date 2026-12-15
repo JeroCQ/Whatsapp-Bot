@@ -1862,7 +1862,7 @@ def direct_response_recovery(monkeypatch):
     monkeypatch.setattr(main, "phone_lock", locked)
     monkeypatch.setattr(main, "_current_job_id", lambda: "synthetic-response-job")
     monkeypatch.setattr(main, "get_or_create_customer_state", lambda *args: state)
-    monkeypatch.setattr(main, "process_message_logic", lambda *args: turn)
+    monkeypatch.setattr(main, "process_message_logic", lambda *args, **kwargs: turn)
     monkeypatch.setattr(main, "save_message_log", log)
     monkeypatch.setattr(main, "pause_bot_for_handoff", pause)
     monkeypatch.setattr(main, "_create_handoff_ticket_if_needed", handoff)
@@ -2065,7 +2065,7 @@ def test_text_failure_after_accepted_catalog_does_not_inherit_catalog_message_id
         observed["posts"].append(kwargs["json"])
         raise requests.exceptions.ReadTimeout()
 
-    monkeypatch.setattr(main, "process_message_logic", lambda *args: turn)
+    monkeypatch.setattr(main, "process_message_logic", lambda *args, **kwargs: turn)
     monkeypatch.setattr(main, "deliver_presaved_file", catalog)
     monkeypatch.setattr(main, "post", post)
     main.process_whatsapp_message("573001234567", "Cliente sintético", "Quiero el catálogo",
@@ -2078,6 +2078,29 @@ def test_text_failure_after_accepted_catalog_does_not_inherit_catalog_message_id
     assert failed[2]["delivery_outcome"] == "unknown"
     assert failed[2]["provider_message_id"] == ""
     assert state["is_paused"]
+
+
+def test_accepted_response_with_projection_failure_is_not_sent_again(monkeypatch, direct_response_recovery):
+    from contextlib import contextmanager
+
+    _, observed = direct_response_recovery
+    @contextmanager
+    def unavailable_projection(*args):
+        yield
+        raise main.ProviderError("meta", "send_text", None, message="provider_acceptance_projection_unavailable")
+    def post(*args, **kwargs):
+        observed["posts"].append(kwargs["json"])
+        return Response(200, {"messages": [{"id": "wamid.synthetic-accepted"}]})
+
+    monkeypatch.setattr(main, "automatic_send_gate", unavailable_projection)
+    monkeypatch.setattr(main, "post", post)
+    main.process_whatsapp_message("573001234567", "Cliente sintético", "¿Cuánto es todo?",
+        event_id="synthetic-accepted", customer_message_received_at=main.datetime.now(main.timezone.utc))
+    assert len(observed["posts"]) == len(observed["handoffs"]) == 1
+    assert "WhatsApp aceptó la respuesta" in observed["paused"][0]
+    failed = next(row for row in observed["logs"] if row[1].startswith("ERROR DE ENTREGA META:"))
+    assert failed[2]["delivery_outcome"] == "accepted"
+    assert failed[2]["provider_message_id"] == "wamid.synthetic-accepted"
 
 
 def test_non_delivery_error_still_creates_emergency_case_under_original_lock_and_trace(monkeypatch, direct_response_recovery):
