@@ -47,7 +47,7 @@ def bot_only_database():
 
     config = types.SimpleNamespace(
         CHATWOOT_ENABLED=False, BUSINESS_ID="future_business",
-        SUPABASE_URL="https://synthetic.supabase.co", SUPABASE_KEY="synthetic-key",
+        SUPABASE_URL="https://synthetic.supabase.co", SUPABASE_KEY="synthetic-key", SUPABASE_TABLE_PREFIX="",
     )
     fake_config = types.ModuleType("config")
     fake_config.config = config
@@ -57,6 +57,7 @@ def bot_only_database():
     fake_observability = types.ModuleType("observability")
     fake_observability.message_metadata = lambda *args: {}
     fake_observability.message_event_key = lambda *args: None
+    fake_observability.operational_event = lambda *args, **kwargs: None
     path = Path(__file__).resolve().parents[1] / "database.py"
     spec = importlib.util.spec_from_file_location("_bot_only_database", path)
     module = importlib.util.module_from_spec(spec)

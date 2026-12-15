@@ -4,7 +4,7 @@ import uuid
 
 from supabase import create_client
 from config import config
-from observability import message_metadata, message_event_key
+from observability import message_metadata, message_event_key, operational_event
 from human_support import human_handoffs_enabled, human_support_provider, uses_crm
 
 from chatty_context import ScopedStorage
@@ -118,11 +118,16 @@ def pause_bot_for_handoff(phone_number: str, reason: str):
         from human_control_store import apply_control
         from observability import current_trace
 
-        source_id = current_trace().get("source_event_id") or uuid.uuid4().hex
-        return apply_control(
+        source_event_id = current_trace().get("source_event_id")
+        source_id = source_event_id or uuid.uuid4().hex
+        outcome = apply_control(
             phone_number, "handoff", command_id=f"handoff:{source_id}", actor="bot",
             expected_version=None, payload={"reason": reason},
         )
+        if source_event_id and outcome.get("control", {}).get("phase") == "waiting":
+            operational_event("TURN_OUTCOME", phone=phone_number, stage="HANDOFF",
+                              reason="awaiting_advisor", result="waiting")
+        return outcome
     supabase.table("conversation_states").update({
         "current_state": "HUMAN_HANDOFF",
         "is_paused": True,

@@ -188,6 +188,29 @@ def test_crm_handoff_uses_authoritative_operation_not_table_update(
     ]
 
 
+def test_accepted_send_with_unavailable_projection_remains_a_send_incident(bot_only_database):
+    from human_send_gate import automatic_send_gate
+    from observability import current_trace, message_trace, update_trace
+    from provider_errors import ProviderError
+
+    config = bot_only_database.config
+    config.HUMAN_SUPPORT_PROVIDER = "crm"
+    config.BUSINESS_ID = "tanaka"
+    finish_attempts = []
+    def finish(attempt, status, **kwargs):
+        finish_attempts.append((status, kwargs.get("provider_message_id")))
+        raise OSError("store unavailable")
+    store = types.SimpleNamespace(begin_send=lambda *a, **kw: {"status": "reserved"}, finish_send=finish)
+    with message_trace(source_event_id="incoming-test", crm_control_version=1):
+        with pytest.raises(ProviderError, match="provider_acceptance_projection_unavailable") as caught:
+            with automatic_send_gate(config, lambda: store, "573000000001", {"type": "text"}):
+                update_trace(provider_message_id="wamid.synthetic")
+        assert caught.value.operation == "send_text"
+        assert not caught.value.confirmed_not_sent
+        assert current_trace()["provider_message_id"] == "wamid.synthetic"
+    assert finish_attempts == [("accepted", "wamid.synthetic")]
+
+
 def test_crm_model_can_request_handoff_with_chatwoot_disabled(routed_bot, monkeypatch):
     route, pauses = routed_bot
     monkeypatch.setattr(
