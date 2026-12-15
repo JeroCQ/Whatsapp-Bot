@@ -688,6 +688,8 @@ SI SE CAMBIA: un valor o zona incorrectos afecta el total del pedido. Un horario
   * **Jamundí / Candelaria / Villa Gorgona / Rozo / Yumbo:** $20.000
   * **Palmira:** $25.000
 
+El barrio La Gran Colombia de Cali aplica a la tarifa de Cali ciudad.
+
 * **Pago para Cali y los destinos con valor listado:** En Cali y ÚNICAMENTE en las zonas enumeradas arriba, no se cobra nevera térmica. El cliente puede pagar el domicilio por adelantado o en efectivo contraentrega. Solo para estos destinos también puede pagar contraentrega la totalidad del pedido, incluidos productos y domicilio.
 
 * **Puntos de Venta (Recomendar confirmar disponibilidad antes):**

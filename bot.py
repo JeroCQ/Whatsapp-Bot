@@ -801,9 +801,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             return BotTurn(with_hours(reply),
                            [], follow_up_message="")
         if not is_image and tanaka:
-            delivery_reply = delivery_only_reply(text, SYSTEM_INSTRUCTION)
-            if delivery_reply.startswith("¿En qué ciudad y barrio") and confirmed_zone and confirmed_zone != "Recogida":
-                delivery_reply = delivery_only_reply(f"¿Cuánto cuesta el domicilio a {confirmed_zone}?", SYSTEM_INSTRUCTION) or delivery_reply
+            delivery_reply = delivery_only_reply(text, SYSTEM_INSTRUCTION, history=active_history, known_zone=confirmed_zone)
             if delivery_reply:
                 return BotTurn(with_hours(delivery_reply), [], follow_up_message="")
             if snapshot_current and not has_payment_review and not independent_request and not status_question:
@@ -822,6 +820,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 return BotTurn(f"¡Holaaa! Qué gusto tenerte por aquí 😍 {TANAKA_PRODUCTS_OFFER}", [])
             if general_products and not (full_catalog_requested or explicit_portfolio):
                 return BotTurn(f"Tenemos arepas, panadería saludable y postres sin azúcar. {TANAKA_PRODUCTS_OFFER}", [])
+        if tanaka and not is_image and is_simple_greeting(text):
+            return BotTurn("¡Hola! 😊 ¿En qué te ayudo hoy?", [], follow_up_message="")
         portfolio_answer = tanaka_portfolio_answer(text, history) if tanaka and not is_image else None
         if portfolio_answer is False:
             return BotTurn("De acuerdo, aquí estamos cuando quieras retomar. ☺️", [], follow_up_message="")
