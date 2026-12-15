@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from black_week import END, START
 from crm.crm_service.visual_order import visual_order_line
 from follow_up_policy import parse_timestamp
+from webhook_utils import is_simple_greeting
 
 
 class RetailLine(BaseModel):
@@ -68,9 +69,13 @@ _KEY_ONLY_REQUEST = re.compile(
     r"\s+(?:la\s+)?llave(?:\s+(?:bold|de pago|para transferir))?(?:\s+por favor)?"
 )
 _DELIVERY_QUESTION = re.compile(
-    r"(?:(?:hola|buenas)[, ]+)?(?:que|cuanto)\s+(?:vale|cuesta|sale)\s+(?:el\s+)?(?:domicilio|envio)"
+    r"(?:(?:hola|buenas)[, ]+)?(?:(?:que|cuanto|a como)\s+(?:valen?|cuestan?|salen?|es|son)\s+|"
+    r"cual es (?:el costo|el valor|el precio) (?:del |de los )?)(?:(?:el|los)\s+)?(?:domicilios?|envios?)"
     r"(?:\s+(?:a|en|para|hasta)\s+([a-z0-9 .-]{2,55}))?"
 )
+_DELIVERY_LOCATION_QUESTION = re.compile(r"\b(?:en que|que|cual es (?:tu|el)|confirmas (?:tu|el))\s+(?:barrio|ciudad|zona)\b")
+_DELIVERY_CONTEXT = re.compile(r"\b(?:domicilio|envio|entrega)\b")
+_STREET_ADDRESS = re.compile(r"^(?:calle|cl|carrera|cra|cr|diagonal|dg|transversal|tv|avenida|av)\.?\s+\d")
 _ORDER_TOTAL_QUESTION = re.compile(
     r"(?:(?:por favor|oye)[ ,]+)?(?:cuanto(?:\s+(?:es|e|seria|queda|pago|debo|te pago|"
     r"debo pagar|tengo que pagar|te transfiero|me sale))*\s*(?:todo|en total|el total)?|"
@@ -160,22 +165,74 @@ def _delivery_rates(instruction):
     return dict(re.findall(r"\* \*\*([^*\n]+):\*\* \$([\d.]+)", shipping))
 
 
-def delivery_only_reply(text, instruction):
-    """Give the shipping tariff independently of a cart or payment."""
-    question = _DELIVERY_QUESTION.fullmatch(_normalize(text).strip(" ¿?¡!.,"))
-    if not question:
-        return ""
-    rates = _delivery_rates(instruction)
-    zone = (question[1] or "").strip()
+def _delivery_lines(text):
+    return [line for raw in text.splitlines() if (line := _normalize(raw).strip(" ¿?¡!.,"))
+            and not is_simple_greeting(line)]
+
+
+def _informational_zone(lines, rates):
+    """Accept location and address lines, leaving other requests to the normal flow."""
+    zones = set()
+    for line in lines:
+        if _STREET_ADDRESS.match(line):
+            continue
+        place = re.sub(r"^(?:en |para |(?:mi |el )?barrio(?: es|:)? )", "", line)
+        zone = place if place in {"cali", "santiago de cali", "ciudad melendez"} else _find_delivery_zone(line, rates)
+        if not zone or zone == "Recogida":
+            return None
+        zones.add(zone)
+    return next(iter(zones), "") if len(zones) <= 1 else None
+
+
+def _delivery_tariff_reply(zone, rates):
+    zone = _normalize(zone)
     city_rate = rates.get("Cali ciudad")
     if zone == "ciudad melendez" and city_rate:
         return f"La tarifa general de Cali es ${city_rate}. ¿Me confirmas el conjunto o sector de la dirección en Ciudad Meléndez para decirte si aplica?"
     if zone in {"cali", "santiago de cali"} and city_rate:
         return f"El domicilio en Cali ciudad vale ${city_rate}. ¿En qué barrio sería?"
-    for name, rate in rates.items():
-        if zone and zone in re.split(r" / | y ", _normalize(name)):
-            return f"El domicilio para esa zona vale ${rate} COP."
+    canonical = _find_delivery_zone(zone, rates) if zone else None
+    if canonical in rates:
+        return f"El domicilio para esa zona vale ${rates[canonical]} COP."
     return "¿En qué ciudad y barrio necesitas el domicilio?" if not zone else ""
+
+
+def delivery_only_reply(text, instruction, *, history=(), known_zone=""):
+    """Answer a shipping-only question or its location reply without opening checkout."""
+    rates = _delivery_rates(instruction)
+    lines = _delivery_lines(text)
+    question = _DELIVERY_QUESTION.fullmatch(lines[0]) if lines else None
+    if question:
+        zone = _informational_zone(lines[1:], rates)
+        if zone is None or (zone and question[1]):
+            return ""
+        fallback = known_zone if known_zone and known_zone != "Recogida" else ""
+        return _delivery_tariff_reply((question[1] or "").strip() or zone or fallback, rates)
+
+    zone = _informational_zone(lines, rates)
+    if zone is None or (not lines and not re.fullmatch(r"[?!¿¡\s]+", text)):
+        return ""
+    for row in reversed(history[-8:]):
+        content = str(row.get("content") or "")
+        if row.get("role") in {"model", "asesor"}:
+            prompt = _normalize(content)
+            if _DELIVERY_LOCATION_QUESTION.search(prompt) and _DELIVERY_CONTEXT.search(prompt):
+                return _delivery_tariff_reply(zone, rates)
+            return ""
+        if row.get("role") != "user" or content.strip() == text.strip():
+            continue
+        prior = _delivery_lines(content)
+        question = _DELIVERY_QUESTION.fullmatch(prior[0]) if prior else None
+        if question:
+            earlier_zone = _informational_zone(prior[1:], rates)
+            if earlier_zone is None:
+                return ""
+            return _delivery_tariff_reply(zone or earlier_zone or (question[1] or "").strip(), rates)
+        earlier_zone = _informational_zone(prior, rates)
+        if earlier_zone is None:
+            return ""
+        zone = zone or earlier_zone
+    return ""
 
 
 def validated_quote(draft, instruction, customer_text, now):
@@ -207,7 +264,10 @@ def selected_delivery_zone(customer_text, instruction):
 
 def _find_delivery_zone(customer_text, rates):
     aliases = {alias: name for name in rates for alias in re.split(r" / | y ", _normalize(name))}
+    aliases.update({_normalize(name): name for name in rates})
     aliases["valle del lili"] = aliases.get("valle de lili")
+    for name in ("gran colombia", "la gran colombia"):
+        aliases[name] = aliases.get("cali ciudad")
     for value in reversed(customer_text.splitlines()):
         text = _normalize(value).strip(" ¿?¡!.,")
         if re.fullmatch(r"(?:prefiero |quiero |voy a |para |mejor )?(?:recoger(?: en la sede)?|recogida)", text):

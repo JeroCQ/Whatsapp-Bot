@@ -295,6 +295,29 @@ def test_tanaka_delivery_question_does_not_start_checkout(routed_bot, monkeypatc
     assert not turn.handoff_requested and not pauses
 
 
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+@pytest.mark.parametrize("message, prior, expected", [
+    ("Hola", [{"role": "model", "content": "¿Qué productos te interesan?"}], "¿En qué te ayudo hoy?"),
+    ("A cómo son los Domicilios", [], "¿En qué ciudad y barrio"),
+    ("Hola\nA cómo son los Domicilios\nEn Cali\n??", [], "$9.000"),
+    ("??", [{"role": "user", "content": "A cómo son los Domicilios"}, {"role": "user", "content": "En Cali"}], "$9.000"),
+    ("En la gran Colombia\nDiagonal 30 #33A-07", [
+        {"role": "user", "content": "Arepas de maduro con queso de almendras"},
+        {"role": "model", "content": "¿En qué barrio o ciudad te encuentras para calcular el valor del domicilio? 😊"},
+    ], "$9.000 COP"),
+])
+def test_tanaka_greeting_and_shipping_context_work_without_gemini(routed_bot, monkeypatch, message, prior, expected):
+    route, pauses = routed_bot
+    module = route.module
+    monkeypatch.setattr(module, "get_message_logs", lambda *_, **__: prior + [{"role": "user", "content": message}])
+    monkeypatch.setattr(module, "_call_gemini", lambda *_, **__: pytest.fail("No provider call for this turn"))
+    turn = module.process_message_logic("573000000001", message)
+    assert expected in turn.response
+    assert not turn.handoff_requested and not pauses and turn.follow_up_message == ""
+    if message.startswith("En la gran Colombia"):
+        assert "¿En qué barrio" not in turn.response
+
+
 def test_new_catalog_request_uses_a_future_business_configured_asset(routed_bot, monkeypatch):
     from file_catalog import PresavedFile
 

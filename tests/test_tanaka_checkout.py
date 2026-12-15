@@ -3,7 +3,7 @@ import unittest
 
 from checkout_payment import CheckoutIntent, payment_destination, verified_total
 from tanaka_checkout import (
-    QUOTE_UNAVAILABLE, asks_order_total, checkout_snapshot_is_current, checkout_snapshot_was_changed,
+    QUOTE_UNAVAILABLE, asks_order_total, checkout_snapshot_is_current, checkout_snapshot_was_changed, delivery_only_reply,
     order_customer_text, quote_and_clarification, quote_with_snapshot, reuse_checkout_snapshot,
     safe_quote_clarification, selected_bold_transfer, validated_quote, verified_snapshot_quote,
 )
@@ -22,6 +22,14 @@ TARIFF = """
   * **Valle de Lili:** $10.000
   * **Jamundí:** $20.000
 """
+
+
+def test_shipping_reply_uses_the_selected_tariff_and_ignores_other_intents():
+    prior = [{"role": "model", "content": "¿En qué barrio o ciudad sería el domicilio?"}]
+    assert "$10.000" in delivery_only_reply("En Valle de Lili", TARIFF, history=prior)
+    assert not delivery_only_reply("En Bogotá", TARIFF, history=prior)
+    assert not delivery_only_reply("En Valle de Lili\nAgrega otro brownie", TARIFF, history=prior)
+    assert not delivery_only_reply("En La Gran Colombia", TARIFF, history=[{"role": "model", "content": "¿Confirmas tu nombre?"}])
 
 
 def test_implicit_payment_destination_preserves_verified_quote_and_uses_the_current_business():
