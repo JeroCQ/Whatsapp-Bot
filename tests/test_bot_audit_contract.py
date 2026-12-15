@@ -127,6 +127,59 @@ def test_tanaka_reuses_the_verified_cart_after_a_preparation_question(routed_bot
     assert reused.reply_quality == ("verified_order_reused",) and not pauses
 
 
+@pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
+def test_tanaka_preserves_the_selection_when_an_edit_invalidates_the_quote(routed_bot, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    route, pauses = routed_bot
+    module = route.module
+    anchor = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    memory = {
+        "_tanaka_checkout": {
+            "version": 1, "selection_confidence": "verified", "anchor_id": 1, "anchor_at": anchor,
+            "items": [{"product": "Brownie Keto sin azucar 120gr", "packs": 1}],
+            "destination": "Valle de Lili", "delivery_on_receipt": False, "black_week": False,
+        },
+        "_chatty_checkout": {"accepted": True, "total_cop": 33000},
+    }
+    stored = []
+    message = "Agrega una Red Velvet"
+    history = [
+        {"role": "user", "id": 1, "created_at": anchor, "content": "Quiero un brownie"},
+        {"role": "user", "id": 2, "content": message},
+    ]
+    monkeypatch.setattr(module, "get_or_create_customer_state", lambda *_: {"is_paused": False, "customer_data": memory})
+    monkeypatch.setattr(module, "get_message_logs", lambda *args, **kwargs: history)
+    monkeypatch.setattr(module, "update_conversation_memory", lambda _, facts, summary, **kwargs: stored.append((facts, summary)))
+    turn = route(message, {"response": "¿La prefieres individual?"})
+
+    data, summary = stored[-1]
+    assert "_tanaka_checkout" not in data and "_chatty_checkout" not in data
+    assert data["_tanaka_selection_before_edit"]["items"] == [{"product": "Brownie Keto sin azucar 120gr", "packs": 1}]
+    assert "1 × Brownie" in summary and "pendiente de actualizar" in summary and "$" not in summary
+    assert "$33.000" not in turn.response and not pauses
+
+
+@pytest.mark.parametrize("text,finish,reason", [
+    (None, "STOP", "empty_response"),
+    ('{"response":', "MAX_TOKENS", "truncated_response"),
+    ('{"response":', "STOP", "invalid_json_response"),
+    ('{"response":"Hola","trigger_handoff":"false"}', "STOP", "invalid_reply_fields"),
+])
+def test_gemini_response_failure_records_reason_without_second_call(routed_bot, monkeypatch, capsys, text, finish, reason):
+    route, pauses = routed_bot
+    calls = []
+    def generate(*args):
+        calls.append(args[0])
+        return types.SimpleNamespace(text=text, candidates=[types.SimpleNamespace(finish_reason=finish)])
+    monkeypatch.setattr(route.module, "_call_gemini", generate)
+    turn = route.module.process_message_logic("57300", "¿Cómo se prepara el producto?")
+
+    assert calls == ["message_logic"]
+    assert len(pauses) == 1 and turn.handoff_requested
+    assert f'"response_issue": "{reason}"' in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("routed_bot", ["tanaka", "memos", "velvet", "briosos"], indirect=True)
 @pytest.mark.parametrize("question", ["Qué productos tienes?", "Tienes catálogo?"])
 def test_new_customer_request_is_not_cancelled_by_historical_delivery(routed_bot, monkeypatch, question):

@@ -9,7 +9,7 @@ from contextlib import contextmanager
 import requests
 
 from human_support import uses_crm
-from observability import current_trace, update_trace
+from observability import current_trace, operational_event, update_trace
 from provider_errors import ProviderError
 
 
@@ -98,19 +98,31 @@ def automatic_send_gate(settings, store_factory, phone, payload):
                 or (error.status is not None and 400 <= error.status < 500)
             )
         )
-        store.finish_send(
-            attempt_id,
-            "failed" if confirmed else "unknown",
-            detail=type(error).__name__,
-        )
+        try:
+            store.finish_send(
+                attempt_id,
+                "failed" if confirmed else "unknown",
+                detail=type(error).__name__,
+            )
+        except Exception as projection_error:
+            operational_event("SEND_PROJECTION_FAILED", phone=phone, stage="DIRECT_RESPONSE",
+                              reason=type(projection_error).__name__, result="send_failure_preserved")
         raise
     else:
         provider_id = current_trace().get("provider_message_id") or ""
-        store.finish_send(
-            attempt_id,
-            "accepted" if provider_id else "unknown",
-            provider_message_id=provider_id,
-        )
+        try:
+            store.finish_send(
+                attempt_id,
+                "accepted" if provider_id else "unknown",
+                provider_message_id=provider_id,
+            )
+        except Exception as error:
+            # A POST already ran. Treat local persistence failure as a send
+            # incident so recovery cannot send a second customer-facing reply.
+            raise ProviderError(
+                "meta", "send_text", None,
+                message="provider_acceptance_projection_unavailable" if provider_id else "provider_acceptance_id_missing",
+            ) from error
         if not provider_id:
             raise ProviderError(
                 "meta", "send_text", None, message="provider_acceptance_id_missing"
