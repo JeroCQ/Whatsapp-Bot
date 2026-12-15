@@ -1623,10 +1623,11 @@ def _recover_whatsapp_processing_error(sender_phone, sender_name, message_body, 
     text_delivery_failed = isinstance(error, ProviderError) and error.provider == "meta" and error.operation == "send_text"
     try:
         if text_delivery_failed:
-            update_trace(provider_message_id="")
+            accepted = bool(current_trace().get("provider_message_id"))
             confirmed = error.confirmed_not_sent or (error.status is not None and 400 <= error.status < 500)
-            outcome = "not_sent" if confirmed else "unknown"
-            reason = ("confirmed_pre_send_failure" if error.confirmed_not_sent else
+            outcome = "accepted" if accepted else "not_sent" if confirmed else "unknown"
+            reason = ("accepted_projection_unavailable" if accepted else
+                      "confirmed_pre_send_failure" if error.confirmed_not_sent else
                       "provider_rejected" if confirmed else "provider_result_ambiguous_manual_review")
             save_message_log(sender_phone, "system", f"ERROR DE ENTREGA META: {technical}. Resultado: {outcome}.",
                              metadata={"delivery_outcome": outcome, "delivery_failure_reason": reason})
@@ -1639,7 +1640,9 @@ def _recover_whatsapp_processing_error(sender_phone, sender_name, message_body, 
                 operational_event("RESPONSE_RECOVERY_SKIPPED", phone=sender_phone, stage="DIRECT_RESPONSE",
                                   reason="conversation_closed_without_pending_request", result="no_handoff_no_resend")
                 return technical
-            reason = ("No se pudo confirmar la entrega de la respuesta por WhatsApp. "
+            reason = ("WhatsApp aceptó la respuesta. No se pudo registrar el envío. Revisa el mensaje antes de responder."
+                      if accepted else
+                      "No se pudo confirmar la entrega de la respuesta por WhatsApp. "
                       "Revisar el mensaje en Meta antes de reenviarlo; puede haber sido aceptado."
                       if not confirmed else
                       "Meta no aceptó la respuesta por WhatsApp. La solicitud necesita revisión del equipo.")
@@ -1676,6 +1679,9 @@ def _send_crm_handoff_notice(phone: str, text: str) -> bool:
     """Acknowledge one actual handoff, never bypass an operator's control."""
     source_id = str(current_trace().get("source_event_id") or "")
     if not text:
+        return False
+    expiry = current_trace().get("meta_window_expires_at")
+    if expiry and not meta_window_is_open(expiry):
         return False
     if not source_id:
         raise ControlError("automatic_send_fenced")
@@ -1920,6 +1926,10 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
             chatwoot_api.send_message_to_chatwoot(conv_id, message_body, is_private=False)
         return
 
+    requires_action = not customer_closes_without_pending_request(message_body, state_record) or bool(effective_media_id)
+    if requires_action:
+        operational_event("TURN_REQUIRES_ACTION", phone=sender_phone, stage="INBOUND",
+                          reason="active_conversation", result="processing")
     audio_bytes = None
     downloaded_mime_type = None
     transcript = None
@@ -2039,6 +2049,9 @@ def _process_whatsapp_message_unlocked(sender_phone: str, sender_name: str, mess
         if delivered_files:
             save_message_log(sender_phone, "system", f"Archivos enviados: {', '.join(delivered_files)}")
         failed_files = [file_id for file_id in ai_turn.requested_files if file_id not in delivered_files]
+        if requires_action and not failed_files and (ai_turn.response or delivered_files):
+            operational_event("TURN_OUTCOME", phone=sender_phone, stage="DIRECT_RESPONSE",
+                              reason="whatsapp_accepted", result="accepted")
         shared_fallback = carousel_link_shared or bool(
             not use_carousel and file_errors and all(getattr(error, "attachment_rejected", False) for error in file_errors)
             and share_portfolio_fallback(sender_phone, failed_files)
