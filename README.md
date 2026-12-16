@@ -4,7 +4,15 @@ A conversational AI assistant for businesses on WhatsApp. It answers catalog que
 
 **Deployed for multiple businesses.** I built the FastAPI and WhatsApp Business API integration, catalog workflows, and human handoff, and supported the system after launch.
 
-[Example conversations](docs/PORTFOLIO_DEMO.md) · [Backend entry point](main.py) · [Catalog tests](tests/test_business_catalog_selection.py) · [Handoff tests](tests/test_chatwoot_integration.py)
+[Example conversations](docs/PORTFOLIO_DEMO.md) · [Failure-path test](tests/test_chatwoot_integration.py#L204-L238) · [Automated checks](https://github.com/JeroCQ/Whatsapp-Bot/actions/workflows/backend-checks.yml)
+
+## Code walkthrough: what happens when catalog delivery fails?
+
+1. **Make the failure visible to the shopper.** The [integration test](tests/test_chatwoot_integration.py#L204-L238) simulates a failed attachment. It checks that the shopper gets an honest message, the bot pauses, a human handoff is requested, and no automated follow-up is scheduled.
+2. **Prevent duplicate handoffs.** The [handoff store](handoff_delivery.py#L49-L79) uses conditional updates to reserve work. [Recovery tests](tests/test_handoff_delivery.py) cover competing workers, bounded retry attempts, and interrupted creation.
+3. **Treat uncertainty differently from failure.** If a worker stops after starting a handoff, the external conversation may already exist. That request is held for reconciliation instead of automatically retried. This trades immediate recovery for a lower risk of duplicate tickets.
+
+Start with the test and handoff store above. [`main.py`](main.py) is the application entry point if you want to trace the full wiring.
 
 ## How it works
 
@@ -25,11 +33,11 @@ flowchart TD
 
 ## Developer review
 
-For a focused local check of catalog selection and operator integration, start in a clean Python environment:
+Run the same focused checks used in [GitHub Actions](.github/workflows/backend-checks.yml). The tests use fixtures and do not require production credentials:
 
 ```bash
 python -m pip install -r requirements-dev.txt
-python -m pytest -q tests/test_business_catalog_selection.py tests/test_chatwoot_integration.py
+python -m pytest -q tests/test_business_catalog_selection.py tests/test_handoff_delivery.py tests/test_chatwoot_integration.py::test_catalog_delivery_failure_pauses_and_creates_explicit_handoff
 ```
 
 The [walkthrough](docs/PORTFOLIO_DEMO.md) uses fictional data and is separate from live systems. The default branch is the public backend reference; individual deployments may run different revisions.
