@@ -130,6 +130,10 @@ class Settings:
     GITHUB_OWNER = os.getenv("GITHUB_OWNER") or os.getenv("RAILWAY_GIT_REPO_OWNER")
     GITHUB_REPO = os.getenv("GITHUB_REPO") or os.getenv("RAILWAY_GIT_REPO_NAME")
     GITHUB_BRANCH = os.getenv("GITHUB_BRANCH") or os.getenv("RAILWAY_GIT_BRANCH") or "main"
+    if (BUSINESS_ID == "memos" and GITHUB_OWNER == os.getenv("RAILWAY_GIT_REPO_OWNER")
+            and GITHUB_REPO == os.getenv("RAILWAY_GIT_REPO_NAME")):
+        # The Memo's checkout loads the wholesale tariff from the deployed file.
+        GITHUB_BRANCH = os.getenv("RAILWAY_GIT_BRANCH") or GITHUB_BRANCH
     GITHUB_SI_PATH = os.getenv("GITHUB_SI_PATH")
     DASHBOARD_API_KEY = os.getenv("DASHBOARD_API_KEY")
     DASHBOARD_CORS_ORIGINS = [

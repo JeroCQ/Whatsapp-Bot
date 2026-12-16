@@ -62,6 +62,17 @@ class SupabaseKeyConfigTests(TestCase):
             self.assertEqual(config.GITHUB_REPO, "manual-repo")
             self.assertEqual(config.GITHUB_BRANCH, "manual-branch")
 
+    def test_memos_same_repo_dashboard_writes_the_branch_that_deploys(self):
+        env = {
+            **REQUIRED_ENV,
+            "RAILWAY_GIT_REPO_OWNER": "railway-owner",
+            "RAILWAY_GIT_REPO_NAME": "railway-repo",
+            "RAILWAY_GIT_BRANCH": "deployed-branch",
+            "GITHUB_BRANCH": "previous-editor-branch",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(load_config().GITHUB_BRANCH, "deployed-branch")
+
     def test_normalizes_unsupported_gemini_latest_alias(self):
         env = {**REQUIRED_ENV, "GEMINI_DASHBOARD_MODEL": "gemini-1.5-flash-latest"}
         with mock.patch.dict(os.environ, env, clear=True):

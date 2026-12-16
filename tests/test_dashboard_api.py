@@ -612,6 +612,29 @@ def test_format_and_save_skips_model_by_default_and_commits_draft(caplog):
     assert "operation=model_format" not in caplog.text
 
 
+def test_memos_editor_publishes_exact_valid_wholesale_prices(monkeypatch):
+    class UnexpectedGemini:
+        def generate(self, *_args, **_kwargs):
+            pytest.fail("Publishing a Memo's tariff must keep the approved draft")
+
+    monkeypatch.setattr(api.config, "BUSINESS_ID", "memos")
+    monkeypatch.setattr(api.config, "GITHUB_SI_PATH", "")
+    path = "src/clients/memos/system_instruction.txt"
+    draft = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf-8").strip()
+    draft = draft.replace("$27.000 por 1.000 g.", "$29.000 por 1.000 g.")
+    github = FakeGitHub()
+    client, headers = make_client(UnexpectedGemini(), github)
+
+    invalid = client.post("/api/format-and-save-si?client_name=memos", headers=headers,
+                          json={"draft_si": draft.replace("$29.000", "por confirmar"), "skip_format": False})
+    assert invalid.status_code == 422 and github.updated is None
+
+    saved = client.post("/api/format-and-save-si?client_name=memos", headers=headers,
+                        json={"draft_si": draft, "skip_format": False})
+    assert saved.status_code == 200 and saved.json()["commit_sha"] == "new-sha"
+    assert github.updated[0] == path and github.updated[1] == draft.encode()
+
+
 def test_requested_formatting_is_async_and_reports_result(caplog):
     github = FakeGitHub()
     client, headers = make_client(FakeGemini("formatted async"), github)

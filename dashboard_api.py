@@ -838,6 +838,14 @@ def format_and_save_si(body: SaveRequest, client_name: str | None = Query(None),
         resolved_client_name = validate_deployment_client(resolved_client_name)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
+    if resolved_client_name == "memos":
+        from memos_pricing import wholesale_tariff
+
+        try:
+            wholesale_tariff(body.draft_si)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return _commit_system_instruction(github, resolved_client_name, body.draft_si)
     if body.skip_format:
         return _commit_system_instruction(github, resolved_client_name, body.draft_si)
 

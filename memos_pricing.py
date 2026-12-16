@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
+from functools import lru_cache
 import re
 import unicodedata
 
@@ -62,21 +63,18 @@ RETAIL = {
     ),
     "yogur": (Presentation("Yogur Deliyogu Natural", "1,8 L", "milliliters", 1800, 11000),),
 }
-WHOLESALE = {
-    "costeno": (_grams("Costeño", "1 kilo", 1000, 21000),),
-    "cuajada": (_grams("Cuajada", "1 kilo", 1000, 12800),),
-    "doble crema": (_grams("Doble Crema", "bloque de 5 libras", 2500, 48000),),
-    "mozzarella la union": (_grams("Mozzarella La Unión", "bloque de 5 libras", 2500, 51000),),
-    "mozzarella don quesote": (_grams("Mozzarella Don Quesote", "bloque de 5 libras", 2500, 53000),),
-    "mozzarella carvajal": (_grams("Mozzarella Carvajal", "bloque de 5 libras", 2500, 52000),),
-    "criollo": (_grams("Criollo", "1 kilo", 1000, 20500),),
-    "campesino redondo": (Presentation("Campesino Redondo", "pieza", "piece", 1, 8500),),
-    "doble crema tajado": (_grams("Doble Crema tajado", "5 libras", 2500, 51000),),
-    "mozzarella tajado": (_grams("Mozzarella tajado", "5 libras", 2500, 54000),),
-}
 _MOZZARELLA_CHOICES = ("mozzarella la union", "mozzarella don quesote", "mozzarella carvajal")
+_WHOLESALE_PRODUCTS = {
+    "costeno", "cuajada", "doble crema", *_MOZZARELLA_CHOICES, "criollo",
+    "campesino redondo", "doble crema tajado", "mozzarella tajado",
+}
+_WHOLESALE_SECTION = re.compile(r"^#+ +POLÍTICA MAYORISTA\s*$", re.M | re.I)
+_WHOLESALE_ROW = re.compile(
+    r"^\s*[-*] \*\*(?P<name>[^*:\n]+):\*\*\s*\$\s*(?P<price>[1-9]\d{0,8}|[1-9]\d{0,2}(?:\.\d{3}){1,2})"
+    r"\s+por\s+(?P<label>.+?)\.?\s*$",
+)
 _ALIASES = {
-    **{product: product for product in RETAIL | WHOLESALE},
+    **{product: product for product in RETAIL.keys() | _WHOLESALE_PRODUCTS},
     "campesino semiduro": "campesino", "mantequilla sin sal": "mantequilla",
     "yogur deliyogu natural": "yogur", "yogurt deliyogu natural": "yogur", "yogurt": "yogur",
     "tipo mozzarella": "mozzarella", "mozarella": "mozzarella",
@@ -149,6 +147,40 @@ def _presentation_amount(raw):
     return "piece", value
 
 
+@lru_cache(maxsize=4)
+def wholesale_tariff(instruction):
+    """Read the approved wholesale prices from the same file the editor saves."""
+    section = _WHOLESALE_SECTION.split(instruction, maxsplit=1)
+    if len(section) != 2:
+        raise ValueError("Falta la sección POLÍTICA MAYORISTA de Memo's")
+    block = re.split(r"^#+\s|^---\s*$", section[1], maxsplit=1, flags=re.M)[0]
+    tariff = {}
+    for line in block.splitlines():
+        match = _WHOLESALE_ROW.fullmatch(line)
+        if not match:
+            continue
+        name, price_text, label = match.group("name", "price", "label")
+        product = _normal(name.strip())
+        if product not in _WHOLESALE_PRODUCTS:
+            continue
+        if product in tariff:
+            raise ValueError(f"Hay más de una tarifa mayorista para {name}")
+        normalized = _normal(label)
+        if normalized in {"kilo", "kilogramo", "1 kilo", "1 kilogramo"} or re.fullmatch(r"(?:1\.000|1000)\s+g(?:ramos?)?", normalized):
+            label, unit, size = "1 kilo", "grams", 1000
+        elif product == "campesino redondo" and normalized in {"pieza", "pieza redonda"}:
+            label, unit, size = "pieza", "piece", 1
+        elif normalized in {"bloque de 5 libras", "presentacion de 5 libras", "5 libras"}:
+            label = "bloque de 5 libras" if normalized.startswith("bloque") else "5 libras"
+            unit, size = "grams", 2500
+        else:
+            raise ValueError(f"Presentación mayorista sin validar para {name}")
+        tariff[product] = (Presentation(name.strip(), label, unit, size, int(price_text.replace(".", ""))),)
+    if missing := _WHOLESALE_PRODUCTS - tariff.keys():
+        raise ValueError(f"Faltan precios mayoristas válidos para {', '.join(sorted(missing))}")
+    return tariff
+
+
 def _priced_line(presentations, raw):
     unit, value = _presentation_amount(raw)
     if unit == "piece" and len(presentations) == 1:
@@ -171,17 +203,17 @@ def _prices(presentations):
     return "; ".join(f"{p.product}, {p.label}: {_money(p.price)}" for p in presentations)
 
 
-def _choose_mozzarella(minimum):
-    choices = tuple(WHOLESALE[name][0] for name in _MOZZARELLA_CHOICES)
+def _choose_mozzarella(minimum, tariff):
+    choices = tuple(tariff[name][0] for name in _MOZZARELLA_CHOICES)
     return MemoQuote(f"Al por mayor, el bloque de 5 libras está así: {_prices(choices)}. "
                      f"La tarifa aplica desde {_money(minimum)} en productos. ¿Cuál marca prefieres?")
 
 
-def _unit_rate(product, current, minimum):
+def _unit_rate(product, current, minimum, tariff):
     retail = RETAIL.get(product, ())
-    wholesale = WHOLESALE.get(product, ())
+    wholesale = tariff.get(product, ())
     if product == "mozzarella" and _WHOLESALE_QUERY.search(current):
-        return _choose_mozzarella(minimum)
+        return _choose_mozzarella(minimum, tariff)
     if _WHOLESALE_QUERY.search(current) and not wholesale:
         return None
     if _WHOLESALE_QUERY.search(current) or (wholesale and not retail):
@@ -225,7 +257,7 @@ def _delivery(destination_text, subtotal):
             "El domicilio se cotiza en Yango según la dirección. El valor del envío queda por confirmar.")
 
 
-def quote_memos(text, *, historical_customer_text="", minimum_cop=300000) -> MemoQuote | None:
+def quote_memos(text, *, instruction, historical_customer_text="", minimum_cop=300000) -> MemoQuote | None:
     """Quote only explicit product/quantity evidence. A subtotal never implies a payable total."""
     current = _normal(text)
     if not current or _HUMAN.search(current) or _AMBIGUOUS.search(current):
@@ -245,10 +277,14 @@ def quote_memos(text, *, historical_customer_text="", minimum_cop=300000) -> Mem
     products = tuple(_product(match[0]) for match in _PRODUCT_RE.finditer(cart))
     if not products:
         return None
+    try:
+        tariff = wholesale_tariff(instruction)
+    except ValueError:
+        return None
     quantity = _extract_order(cart)
     if not quantity:
         if len(products) == 1 and _RATE.search(current) and not re.search(_QUANTITY, cart):
-            return _unit_rate(products[0], current, minimum_cop)
+            return _unit_rate(products[0], current, minimum_cop, tariff)
         return None
     if cart == current and not (_ORDER.search(current) or _RATE.search(current) or _TOTAL.search(current)):
         return None
@@ -256,14 +292,15 @@ def quote_memos(text, *, historical_customer_text="", minimum_cop=300000) -> Mem
         return None
 
     wants_wholesale = bool(_WHOLESALE_QUERY.search(cart))
-    wholesale_lines = tuple(_priced_line(WHOLESALE.get(product, ()), raw) for product, raw in quantity)
+    wholesale_lines = tuple(_priced_line(tariff.get(product, ()), raw) for product, raw in quantity)
     known_wholesale = sum(line[0].price * line[1] for line in wholesale_lines if line)
     if "mozzarella" in products:
-        brand_estimates = tuple(_priced_line(WHOLESALE[_MOZZARELLA_CHOICES[1]], raw)
+        highest_brand = max((tariff[name] for name in _MOZZARELLA_CHOICES), key=lambda options: options[0].price)
+        brand_estimates = tuple(_priced_line(highest_brand, raw)
                                 for product, raw in quantity if product == "mozzarella")
         known_maximum = known_wholesale + sum(line[0].price * line[1] for line in brand_estimates if line)
         if wants_wholesale or known_maximum >= minimum_cop:
-            return _choose_mozzarella(minimum_cop)
+            return _choose_mozzarella(minimum_cop, tariff)
 
     retail_lines = tuple(_priced_line(RETAIL.get(product, ()), raw) for product, raw in quantity)
     retail_subtotal = sum(line[0].price * line[1] for line in retail_lines if line)
