@@ -1,5 +1,7 @@
 # Chatty: WhatsApp Sales and Support
 
+[![Chatty backend checks](https://github.com/JeroCQ/Whatsapp-Bot/actions/workflows/backend-checks.yml/badge.svg?branch=main)](https://github.com/JeroCQ/Whatsapp-Bot/actions/workflows/backend-checks.yml)
+
 A conversational AI assistant for businesses on WhatsApp. It answers catalog questions, handles voice messages and follow-ups, and hands conversations to a human operator when needed.
 
 **Deployed for multiple businesses.** I built the FastAPI and WhatsApp Business API integration, catalog workflows, and human handoff, and supported the system after launch.
