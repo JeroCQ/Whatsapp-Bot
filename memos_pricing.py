@@ -32,50 +32,24 @@ class MemoQuote:
         return self.total_cop is not None
 
 
-def _grams(product, label, size, price):
-    return Presentation(product, label, "grams", size, price)
-
-
-# The active Memo's operating instruction approves these exact presentations.
-# Generic queso tajado and the separately listed doble crema tajado block have
-# distinct prices. A wholesale Campesino Redondo has no approved weight.
-RETAIL = {
-    "cuajada": (_grams("Cuajada", "1 kilo", 1000, 18000),),
-    "campesino": (_grams("Campesino semiduro", "1 kilo", 1000, 22000),),
-    "campesino redondo": (_grams("Campesino Redondo", "500 g", 500, 10000),),
-    "costeno": (_grams("Costeño", "1 kilo", 1000, 25000),),
-    "doble crema": (_grams("Doble Crema", "bloque de 5 libras", 2500, 51000),),
-    "doble crema tajado": (_grams("Doble Crema tajado", "5 libras", 2500, 54000),),
-    "mozzarella": (_grams("Mozzarella", "5 libras", 2500, 56000),),
-    "mozzarella tajado": (_grams("Mozzarella tajado", "5 libras", 2500, 59000),),
-    "criollo": (_grams("Criollo", "1 kilo", 1000, 22000),),
-    "queso tajado": (
-        _grams("Queso tajado Doble Crema", "200 g", 200, 4700),
-        _grams("Queso tajado Doble Crema", "220 g", 220, 5000),
-        _grams("Queso tajado Doble Crema", "250 g", 250, 6100),
-        _grams("Queso tajado Doble Crema", "400 g", 400, 9400),
-        _grams("Queso tajado Doble Crema", "500 g", 500, 11800),
-        _grams("Queso tajado Doble Crema", "2.500 g", 2500, 59000),
-    ),
-    "mantequilla": (
-        _grams("Mantequilla sin sal", "250 g", 250, 8000),
-        _grams("Mantequilla sin sal", "500 g", 500, 16000),
-    ),
-    "yogur": (Presentation("Yogur Deliyogu Natural", "1,8 L", "milliliters", 1800, 11000),),
+_RETAIL_PRODUCTS = {
+    "cuajada", "campesino", "campesino redondo", "costeno", "doble crema",
+    "doble crema tajado", "mozzarella", "mozzarella tajado", "criollo",
+    "queso tajado", "mantequilla", "yogur",
 }
 _MOZZARELLA_CHOICES = ("mozzarella la union", "mozzarella don quesote", "mozzarella carvajal")
 _WHOLESALE_PRODUCTS = {
     "costeno", "cuajada", "doble crema", *_MOZZARELLA_CHOICES, "criollo",
     "campesino redondo", "doble crema tajado", "mozzarella tajado",
 }
-_WHOLESALE_SECTION = re.compile(r"^#+ +POLÍTICA MAYORISTA\s*$", re.M | re.I)
-_WHOLESALE_ROW = re.compile(
+_TARIFF_ROW = re.compile(
     r"^\s*[-*] \*\*(?P<name>[^*:\n]+):\*\*\s*\$\s*(?P<price>[1-9]\d{0,8}|[1-9]\d{0,2}(?:\.\d{3}){1,2})"
     r"\s+por\s+(?P<label>.+?)\.?\s*$",
 )
+_TARIFF_NAME = re.compile(r"^\s*[-*] \*\*(?P<name>[^*:\n]+):\*\*")
 _ALIASES = {
-    **{product: product for product in RETAIL.keys() | _WHOLESALE_PRODUCTS},
-    "campesino semiduro": "campesino", "mantequilla sin sal": "mantequilla",
+    **{product: product for product in _RETAIL_PRODUCTS | _WHOLESALE_PRODUCTS},
+    "queso tajado doble crema": "queso tajado", "campesino semiduro": "campesino", "mantequilla sin sal": "mantequilla",
     "yogur deliyogu natural": "yogur", "yogurt deliyogu natural": "yogur", "yogurt": "yogur",
     "tipo mozzarella": "mozzarella", "mozarella": "mozzarella",
     "mozarella tajado": "mozzarella tajado", "mozarella la union": "mozzarella la union",
@@ -147,38 +121,96 @@ def _presentation_amount(raw):
     return "piece", value
 
 
+def _section(instruction, title):
+    sections = re.split(rf"^#+ +{re.escape(title)}[ \t]*$", instruction, flags=re.M | re.I)
+    if len(sections) != 2:
+        raise ValueError(f"Debe haber una sección {title} en Memo's")
+    return re.split(r"^#+\s|^---[ \t]*$", sections[1], maxsplit=1, flags=re.M)[0]
+
+
+def _approved_presentation(name, label, price):
+    normalized = _normal(label)
+    if normalized in {"kilo", "kilogramo", "1 kilo", "1 kilogramo"} or re.fullmatch(r"(?:1\.000|1000)\s+g(?:ramos?)?", normalized):
+        label, unit, size = "1 kilo", "grams", 1000
+    elif normalized in {"pieza", "pieza redonda"}:
+        label, unit, size = "pieza", "piece", 1
+    else:
+        amount = normalized.removeprefix("bloque de ").removeprefix("presentacion de ")
+        if not re.fullmatch(_QUANTITY, amount):
+            raise ValueError(f"Presentación sin validar para {name}")
+        unit, size = _presentation_amount(amount)
+        if unit not in {"grams", "milliliters"} or size <= 0 or int(size) != size:
+            raise ValueError(f"Presentación sin validar para {name}")
+        label = label.removeprefix("presentación de ")
+    return Presentation(name, label, unit, int(size), price)
+
+
+def _tariff(instruction, title, products, *, allow_multiple):
+    tariff = {}
+    for line in _section(instruction, title).splitlines():
+        heading = _TARIFF_NAME.match(line)
+        if not heading:
+            continue
+        name = heading["name"].strip()
+        product = _ALIASES.get(_normal(name))
+        if product not in products:
+            continue
+        match = _TARIFF_ROW.fullmatch(line)
+        if not match:
+            raise ValueError(f"Precio o presentación sin validar para {name} en {title}")
+        price_text, label = match.group("price", "label")
+        presentation = _approved_presentation(name, label, int(price_text.replace(".", "")))
+        existing = tariff.get(product, ())
+        if any(not allow_multiple or (item.unit, item.size) == (presentation.unit, presentation.size) for item in existing):
+            raise ValueError(f"Hay más de una tarifa para la misma presentación de {name} en {title}")
+        tariff[product] = (*existing, presentation)
+    if missing := products - tariff.keys():
+        raise ValueError(f"Faltan precios válidos para {', '.join(sorted(missing))} en {title}")
+    return tariff
+
+
 @lru_cache(maxsize=4)
 def wholesale_tariff(instruction):
-    """Read the approved wholesale prices from the same file the editor saves."""
-    section = _WHOLESALE_SECTION.split(instruction, maxsplit=1)
-    if len(section) != 2:
-        raise ValueError("Falta la sección POLÍTICA MAYORISTA de Memo's")
-    block = re.split(r"^#+\s|^---\s*$", section[1], maxsplit=1, flags=re.M)[0]
-    tariff = {}
-    for line in block.splitlines():
-        match = _WHOLESALE_ROW.fullmatch(line)
+    return _tariff(instruction, "POLÍTICA MAYORISTA", _WHOLESALE_PRODUCTS, allow_multiple=False)
+
+
+@lru_cache(maxsize=4)
+def retail_tariff(instruction):
+    return _tariff(instruction, "PRODUCTOS Y PRECIOS AL DETAL", _RETAIL_PRODUCTS, allow_multiple=True)
+
+
+@dataclass(frozen=True)
+class DeliveryPolicy:
+    pickup_address: str
+    free_cali_cop: int
+    free_regional_cop: int
+    variable_notice: str
+
+
+@lru_cache(maxsize=4)
+def delivery_policy(instruction):
+    block = _section(instruction, "INFORMACIÓN OPERATIVA")
+
+    def field(title):
+        rows = re.findall(rf"^\s*[-*] \*\*{re.escape(title)}:\*\* ([^\n]+)$", block, flags=re.M)
+        if len(rows) != 1 or not rows[0].strip():
+            raise ValueError(f"Se requiere un valor válido para {title} de Memo's")
+        return rows[0].strip()
+
+    def threshold(title):
+        match = re.fullmatch(r"Desde \$([1-9]\d{0,8}|[1-9]\d{0,2}(?:\.\d{3}){1,2}) COP\.?", field(title), re.I)
         if not match:
-            continue
-        name, price_text, label = match.group("name", "price", "label")
-        product = _normal(name.strip())
-        if product not in _WHOLESALE_PRODUCTS:
-            continue
-        if product in tariff:
-            raise ValueError(f"Hay más de una tarifa mayorista para {name}")
-        normalized = _normal(label)
-        if normalized in {"kilo", "kilogramo", "1 kilo", "1 kilogramo"} or re.fullmatch(r"(?:1\.000|1000)\s+g(?:ramos?)?", normalized):
-            label, unit, size = "1 kilo", "grams", 1000
-        elif product == "campesino redondo" and normalized in {"pieza", "pieza redonda"}:
-            label, unit, size = "pieza", "piece", 1
-        elif normalized in {"bloque de 5 libras", "presentacion de 5 libras", "5 libras"}:
-            label = "bloque de 5 libras" if normalized.startswith("bloque") else "5 libras"
-            unit, size = "grams", 2500
-        else:
-            raise ValueError(f"Presentación mayorista sin validar para {name}")
-        tariff[product] = (Presentation(name.strip(), label, unit, size, int(price_text.replace(".", ""))),)
-    if missing := _WHOLESALE_PRODUCTS - tariff.keys():
-        raise ValueError(f"Faltan precios mayoristas válidos para {', '.join(sorted(missing))}")
-    return tariff
+            raise ValueError(f"Indica el mínimo en COP para {title} de Memo's")
+        return int(match[1].replace(".", ""))
+
+    return DeliveryPolicy(field("Recogida"), threshold("Domicilio gratis en Cali"),
+                          threshold("Domicilio gratis en rutas regionales"), field("Domicilio de costo variable"))
+
+
+def validate_editor_values(instruction):
+    retail_tariff(instruction)
+    wholesale_tariff(instruction)
+    delivery_policy(instruction)
 
 
 def _priced_line(presentations, raw):
@@ -209,8 +241,8 @@ def _choose_mozzarella(minimum, tariff):
                      f"La tarifa aplica desde {_money(minimum)} en productos. ¿Cuál marca prefieres?")
 
 
-def _unit_rate(product, current, minimum, tariff):
-    retail = RETAIL.get(product, ())
+def _unit_rate(product, current, minimum, tariff, retail_prices):
+    retail = retail_prices.get(product, ())
     wholesale = tariff.get(product, ())
     if product == "mozzarella" and _WHOLESALE_QUERY.search(current):
         return _choose_mozzarella(minimum, tariff)
@@ -240,21 +272,20 @@ def _extract_order(text):
     return items
 
 
-def _delivery(destination_text, subtotal):
+def _delivery(destination_text, subtotal, policy):
     pickup, shipping = _PICKUP.search(destination_text), _DELIVERY.search(destination_text)
     if pickup and not shipping:
-        return ("pickup", "Recogida", subtotal, "Recogida en la bodega del barrio Obrero, Cali. "
+        return ("pickup", "Recogida", subtotal, f"Recogida en {policy.pickup_address.rstrip('.')}. "
                 "Avísanos por este chat antes de llegar y toca el timbre en la puerta.")
     city = set(_CITY.findall(destination_text))
     if pickup or not shipping or len(city) != 1:
         return ("unresolved", None, None,
                 "¿Prefieres recoger en la bodega o domicilio? Si es domicilio, dime en qué ciudad.")
     city_name = _CITY_LABEL[next(iter(city))]
-    threshold = 300000 if city_name == "Cali" else 400000
+    threshold = policy.free_cali_cop if city_name == "Cali" else policy.free_regional_cop
     if subtotal >= threshold:
         return "free", city_name, subtotal, f"El domicilio en {city_name} es gratis."
-    return ("yango", city_name, None,
-            "El domicilio se cotiza en Yango según la dirección. El valor del envío queda por confirmar.")
+    return ("yango", city_name, None, policy.variable_notice)
 
 
 def quote_memos(text, *, instruction, historical_customer_text="", minimum_cop=300000) -> MemoQuote | None:
@@ -279,12 +310,14 @@ def quote_memos(text, *, instruction, historical_customer_text="", minimum_cop=3
         return None
     try:
         tariff = wholesale_tariff(instruction)
+        retail_prices = retail_tariff(instruction)
+        delivery_rules = delivery_policy(instruction)
     except ValueError:
         return None
     quantity = _extract_order(cart)
     if not quantity:
         if len(products) == 1 and _RATE.search(current) and not re.search(_QUANTITY, cart):
-            return _unit_rate(products[0], current, minimum_cop, tariff)
+            return _unit_rate(products[0], current, minimum_cop, tariff, retail_prices)
         return None
     if cart == current and not (_ORDER.search(current) or _RATE.search(current) or _TOTAL.search(current)):
         return None
@@ -302,7 +335,7 @@ def quote_memos(text, *, instruction, historical_customer_text="", minimum_cop=3
         if wants_wholesale or known_maximum >= minimum_cop:
             return _choose_mozzarella(minimum_cop, tariff)
 
-    retail_lines = tuple(_priced_line(RETAIL.get(product, ()), raw) for product, raw in quantity)
+    retail_lines = tuple(_priced_line(retail_prices.get(product, ()), raw) for product, raw in quantity)
     retail_subtotal = sum(line[0].price * line[1] for line in retail_lines if line)
     if wants_wholesale or retail_subtotal >= minimum_cop:
         redondo_weight = any(product == "campesino redondo" and line is None
@@ -323,7 +356,7 @@ def quote_memos(text, *, instruction, historical_customer_text="", minimum_cop=3
     purchase_type = "mayorista" if wholesale else "detal"
     detail = "\n".join(f"• {count} × {pack.product} ({pack.label}) a {_money(pack.price)} = {_money(count * pack.price)}"
                        for pack, count in lines)
-    delivery, destination, total, shipping = _delivery(current if cart == current else f"{cart}\n{current}", subtotal)
+    delivery, destination, total, shipping = _delivery(current if cart == current else f"{cart}\n{current}", subtotal, delivery_rules)
     note = f" La tarifa mayorista aplica desde {_money(minimum_cop)} en productos." if wants_wholesale and not wholesale else ""
     return MemoQuote(
         f"Cotización {'al por mayor' if wholesale else 'al detal'}\n{detail}\n"

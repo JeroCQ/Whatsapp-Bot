@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -633,6 +634,45 @@ def test_memos_editor_publishes_exact_valid_wholesale_prices(monkeypatch):
                         json={"draft_si": draft, "skip_format": False})
     assert saved.status_code == 200 and saved.json()["commit_sha"] == "new-sha"
     assert github.updated[0] == path and github.updated[1] == draft.encode()
+
+
+def test_memos_assistant_updates_price_and_delivery_used_by_checkout(monkeypatch):
+    from memos_pricing import quote_memos
+
+    monkeypatch.setattr(api.config, "BUSINESS_ID", "memos")
+    monkeypatch.setattr(api.config, "GITHUB_SI_PATH", "")
+    path = "src/clients/memos/system_instruction.txt"
+    original = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf-8").strip()
+    edits = [
+        ("* **Cuajada:** $18.000 por 1.000 g.", "* **Cuajada:** $19.000 por 1.000 g."),
+        ("* **Domicilio gratis en Cali:** Desde $300.000 COP.", "* **Domicilio gratis en Cali:** Desde $500.000 COP."),
+        ("* **Recogida:** Calle 25 # 9-38, Barrio Obrero, Cali.", "* **Recogida:** Calle 12 # 34-56, Cali."),
+    ]
+    proposals = [
+        {"id": str(i), "explicacion": "Cambio solicitado", "texto_original": before, "texto_nuevo": after}
+        for i, (before, after) in enumerate(edits)
+    ]
+    github = FakeGitHub()
+    client, headers = make_client(FakeGemini(json.dumps(proposals)), github)
+    generated = client.post("/api/generate-si-changes?client_name=memos", headers=headers, json={
+        "current_si": original,
+        "user_request": "Cuajada al detal $19.000 por kilo, envío gratis en Cali desde $500.000 y recogida en Calle 12 # 34-56.",
+    })
+    assert generated.status_code == 200
+    draft = original
+    for proposal in generated.json():
+        draft = draft.replace(proposal["texto_original"], proposal["texto_nuevo"], 1)
+    invalid = client.post("/api/format-and-save-si?client_name=memos", headers=headers,
+                          json={"draft_si": draft.replace("$500.000 COP", "pronto")})
+    assert invalid.status_code == 422 and github.updated is None
+
+    saved = client.post("/api/format-and-save-si?client_name=memos", headers=headers, json={"draft_si": draft})
+    assert saved.status_code == 200
+    published = github.updated[1].decode()
+    pickup = quote_memos("Quiero 2 kilos de cuajada para recoger", instruction=published)
+    assert pickup.total_cop == 38000 and "Calle 12 # 34-56" in pickup.reply
+    delivery = quote_memos("Quiero 12 kilos de Costeño a domicilio en Cali", instruction=published)
+    assert delivery.subtotal_cop == 324000 and not delivery.payable
 
 
 def test_requested_formatting_is_async_and_reports_result(caplog):
