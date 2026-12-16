@@ -227,9 +227,10 @@ _PAYMENT_REVIEW_WORDS = re.compile(r"\b(?:comprobante|pago|abono|transferencia|r
 _PAYMENT_VERIFY_WORDS = re.compile(r"\b(?:comprobante|verific\w*|valid\w*|confirm\w*|revis\w*|concili\w*|abono)\b")
 _INDEPENDENT_SUPPORT = re.compile(
     r"\b(?:reclam\w*|queja|reembols\w*|devolucion|fraude|estafa|duplicad\w*|cobro doble|"
-    r"pago rechazado|garantia|mal estado|wholesale|mayorista|al por mayor|maquila|distribucion|"
+    r"pago rechazado|garantia|mal estado|maquila|distribucion|"
     r"(?:asesor|humano|agente)\s+por favor|(?:hablar|comunicarme|conectarme)\s+con\s+(?:un[ao]?\s+)?(?:asesor\w*|agente|persona|humano))\b"
 )
+_WHOLESALE_SUPPORT = re.compile(r"\b(?:wholesale|mayorista|al por mayor)\b")
 _UNVERIFIED_PAYMENT_CLAIM = re.compile(
     r"\b(?:pagad[oa]|(?:pago|transferencia|abono|pedido)\s+(?:(?:ya )?(?:fue|esta|quedo|ha sido)\s+)?"
     r"(?:confirmad[oa]|verificad[oa]|aprobad[oa]|recibid[oa])|(?:confirmamos|verificamos|validamos|recibimos)"
@@ -588,7 +589,12 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         for row in history[-5:]
     )
     payment_text = _payment_text(text)
-    independent_request = bool(_INDEPENDENT_SUPPORT.search(payment_text) or payment_text.strip(" .¿?¡!,") in {"asesor", "humano", "agente"})
+    regular_memos_wholesale = memos and policy.standard_wholesale_self_service and not is_image and not has_payment_review
+    independent_request = bool(
+        _INDEPENDENT_SUPPORT.search(payment_text)
+        or (not regular_memos_wholesale and _WHOLESALE_SUPPORT.search(payment_text))
+        or payment_text.strip(" .¿?¡!,") in {"asesor", "humano", "agente"}
+    )
     status_question = bool(_PAYMENT_STATUS_QUESTION.search(payment_text)) and (
         "?" in str(text) or bool(re.match(r"\s*(?:ya\s+)?(?:validaron|verificaron|confirmaron|recibieron|recibiste)\b", payment_text))
     )
@@ -984,7 +990,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             elif memos:
                 evidence = scoped_memo_evidence(active_history, ai_data.get("memo_order_evidence") or [])
                 # The calculator receives only customer statements, never the model's prices or totals.
-                memo_quote = quote_memos(text, historical_customer_text=evidence,
+                memo_quote = quote_memos(text, instruction=SYSTEM_INSTRUCTION, historical_customer_text=evidence,
                                          minimum_cop=policy.wholesale_minimum_cop or 300_000)
                 if memo_quote:
                     catalog_reply = memo_quote.reply
@@ -1003,7 +1009,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         trigger_handoff = ai_data.get("trigger_handoff", False) and not preapproved_retail_reply
         reason = ai_data.get("handoff_reason", "Transferencia por IA")
         payment_reason = _payment_text(reason)
-        receipt_only = has_payment_review and not independent_request and not _INDEPENDENT_SUPPORT.search(payment_reason) and (
+        independent_reason = _INDEPENDENT_SUPPORT.search(payment_reason) or _WHOLESALE_SUPPORT.search(payment_reason)
+        receipt_only = has_payment_review and not independent_request and not independent_reason and (
             (_PAYMENT_REVIEW_WORDS.search(payment_reason) and _PAYMENT_VERIFY_WORDS.search(payment_reason))
             or (receipt_checkout and payment_reason.strip() in {"", "transferencia por ia"})
         )

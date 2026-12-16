@@ -360,6 +360,19 @@ def test_new_catalog_request_uses_a_future_business_configured_asset(routed_bot,
     assert turn.requested_files == ["catalogo_future"]
 
 
+@pytest.mark.parametrize("routed_bot", ["memos"], indirect=True)
+def test_memos_checkout_uses_the_published_wholesale_tariff(routed_bot):
+    route, pauses = routed_bot
+    turn = route("Quiero 12 kilos de Costeño y 4 kilos de Cuajada al por mayor para recoger", {
+        "response": "El total es $303.200.",
+        "checkout_intent": {"action": "quote"},
+        "purchase_type": "mayorista",
+    })
+    assert "$27.000" in turn.response and "$15.000" in turn.response
+    assert "$384.000" in turn.response and "$303.200" not in turn.response
+    assert not pauses
+
+
 @pytest.mark.parametrize("reason", ["", "B2B_HIGH_VALUE: subtotal de productos desde $300.000 COP", "Pedido mayorista"])
 def test_memos_wholesale_quotes_continue_without_a_handoff(routed_bot, monkeypatch, reason):
     route, pauses = routed_bot
