@@ -35,6 +35,10 @@ from conversation_quality import (
 )
 from receipt_checkout import ACKNOWLEDGEMENT, last_receipt_collection, remaining_delivery_fields
 from velvet_pricing import VelvetCheckout, quote_velvet_checkout
+from price_catalog import (
+    PRICE_CONTROLLED_BUSINESSES, catalog_requested, contains_price, link_surcharge_percent, price_catalog_reply,
+    static_sales_catalog, unit_price_requested,
+)
 from memos_pricing import quote_memos
 from conversation_summary import compact_order_summary, merge_customer_facts, supplied_customer_facts
 from crm.crm_service.checkout_facts import requested_service_date
@@ -175,6 +179,13 @@ class BotResponse(BaseModel):
     follow_up_message: str | None = None
     follow_up_delay_minutes: int = 120
     checkout_intent: CheckoutIntent | None = None
+    published_price_products: list[str] = Field(
+        default_factory=list, max_length=5,
+        description="Nombres exactos del tarifario que corresponden a la consulta de precio por unidad.",
+    )
+    published_catalog_requested: bool = Field(
+        default=False, description="El cliente pidió explorar el catálogo o una lista de precios sin liquidar un pedido.",
+    )
 
 
 class QualifiedPurchaseResponse(BotResponse):
@@ -223,9 +234,10 @@ _PAYMENT_REVIEW_WORDS = re.compile(r"\b(?:comprobante|pago|abono|transferencia|r
 _PAYMENT_VERIFY_WORDS = re.compile(r"\b(?:comprobante|verific\w*|valid\w*|confirm\w*|revis\w*|concili\w*|abono)\b")
 _INDEPENDENT_SUPPORT = re.compile(
     r"\b(?:reclam\w*|queja|reembols\w*|devolucion|fraude|estafa|duplicad\w*|cobro doble|"
-    r"pago rechazado|garantia|mal estado|wholesale|mayorista|al por mayor|maquila|distribucion|"
+    r"pago rechazado|garantia|mal estado|maquila|distribucion|"
     r"(?:asesor|humano|agente)\s+por favor|(?:hablar|comunicarme|conectarme)\s+con\s+(?:un[ao]?\s+)?(?:asesor\w*|agente|persona|humano))\b"
 )
+_WHOLESALE_SUPPORT = re.compile(r"\b(?:wholesale|mayorista|al por mayor)\b")
 _UNVERIFIED_PAYMENT_CLAIM = re.compile(
     r"\b(?:pagad[oa]|(?:pago|transferencia|abono|pedido)\s+(?:(?:ya )?(?:fue|esta|quedo|ha sido)\s+)?"
     r"(?:confirmad[oa]|verificad[oa]|aprobad[oa]|recibid[oa])|(?:confirmamos|verificamos|validamos|recibimos)"
@@ -286,19 +298,13 @@ def refresh_managed_catalogs(*, strict=False) -> dict[str, PresavedFile]:
     """Merge Lovable-managed metadata in place so senders see additions immediately."""
     rows = get_catalog_assets(raise_on_error=True) if strict else get_catalog_assets()
     refreshed = load_file_catalog(config.PRESAVED_FILES_JSON, "PRESAVED_FILES_JSON")
-    if not rows:
-        if "catalogo_pdf" in refreshed:
-            refreshed["catalogo_pdf"] = replace(refreshed["catalogo_pdf"], link=config.catalog_public_url())
-        FILE_CATALOG.clear()
-        FILE_CATALOG.update(refreshed)
-        return FILE_CATALOG
-    merge_managed_catalogs(
-        refreshed,
-        rows,
-        lambda file_id: config.catalog_public_url(catalog_id=file_id),
-    )
+    if rows:
+        merge_managed_catalogs(refreshed, rows, lambda file_id: config.catalog_public_url(catalog_id=file_id))
+    elif "catalogo_pdf" in refreshed:
+        refreshed["catalogo_pdf"] = replace(refreshed["catalogo_pdf"], link=config.catalog_public_url())
     FILE_CATALOG.clear()
-    FILE_CATALOG.update(refreshed)
+    FILE_CATALOG.update({file_id: item for file_id, item in refreshed.items()
+                         if not static_sales_catalog(config.BUSINESS_ID, file_id)})
     return FILE_CATALOG
 
 
@@ -447,6 +453,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     tanaka = config.BUSINESS_ID == "tanaka"
     velvet = config.BUSINESS_ID == "velvet"
     memos = config.BUSINESS_ID == "memos"
+    price_controlled = config.BUSINESS_ID in PRICE_CONTROLLED_BUSINESSES
     history = get_message_logs(phone, limit=50, reply_context=True)
     active_history = active_order_history(history) if tanaka or velvet or memos else history
     recent_turns = conversational_messages(active_history)
@@ -548,12 +555,21 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         {file_id: item for file_id, item in FILE_CATALOG.items() if file_id != primary_catalog}
         if portfolio and not pdf_fallback else FILE_CATALOG
     )
+    available_files = {file_id: item for file_id, item in available_files.items()
+                       if not static_sales_catalog(config.BUSINESS_ID, file_id)} if price_controlled else available_files
     system_instruction_with_files = extend_system_instruction(
-        MODEL_INSTRUCTION, FILE_CATALOG, primary_catalog_id=primary_catalog,
+        MODEL_INSTRUCTION, available_files, primary_catalog_id=primary_catalog,
         photo_portfolio_pdf_fallback=pdf_fallback, offer_photo_portfolio_first=tanaka,
     )
     if not handoffs_enabled:
         system_instruction_with_files += "\n\n" + _BOT_ONLY_INSTRUCTION
+    if price_controlled:
+        system_instruction_with_files += (
+            "\nEl programa publica los precios desde el tarifario. Para una consulta de unidad, usa"
+            " published_price_products con los nombres exactos. Para explorar el catálogo, usa"
+            " published_catalog_requested. Deja los importes fuera de response y follow_up_message."
+            " Para liquidar o cobrar usa los campos del pedido y checkout_intent."
+        )
     photo = current_trace().get("photo_triage") or {} if is_image else {}
     photo_kind = photo.get("kind")
     from payment_reviews import parallel_payment_review_enabled, payment_review_context
@@ -577,7 +593,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         for row in history[-5:]
     )
     payment_text = _payment_text(text)
-    independent_request = bool(_INDEPENDENT_SUPPORT.search(payment_text) or payment_text.strip(" .¿?¡!,") in {"asesor", "humano", "agente"})
+    explicit_support = bool(_INDEPENDENT_SUPPORT.search(payment_text) or payment_text.strip(" .¿?¡!,") in {"asesor", "humano", "agente"})
+    standard_wholesale = (velvet or memos) and policy.standard_wholesale_self_service and not is_image and not has_payment_review
+    independent_request = explicit_support or (not standard_wholesale and bool(_WHOLESALE_SUPPORT.search(payment_text)))
     status_question = bool(_PAYMENT_STATUS_QUESTION.search(payment_text)) and (
         "?" in str(text) or bool(re.match(r"\s*(?:ya\s+)?(?:validaron|verificaron|confirmaron|recibieron|recibiste)\b", payment_text))
     )
@@ -861,6 +879,19 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         if portfolio_answer is False:
             return BotTurn("De acuerdo, aquí estamos cuando quieras retomar. ☺️", [], follow_up_message="")
         portfolio_accepted = can_offer_tanaka_products and portfolio_answer is True
+        if price_controlled and not is_image and not explicit_support and not has_payment_review:
+            velvet_line = velvet and bool(re.fullmatch(
+                r"(?:mochis?|tortas?|postres)(?: al por mayor| al detal)?", _payment_text(text).strip(" ¿?¡!.,"),
+            ))
+            list_requested = bool(catalog_requested(text) or requests_general_products(text) or velvet_line
+                                  or portfolio_accepted or full_catalog_requested or explicit_portfolio)
+            if list_requested or unit_price_requested(text):
+                direct_price = tanaka_retail_reply(text, SYSTEM_INSTRUCTION, ad_topic) if tanaka and not independent_request and not list_requested else ""
+                prices = direct_price or price_catalog_reply(
+                    config.BUSINESS_ID, SYSTEM_INSTRUCTION, text, list_requested=list_requested,
+                )
+                if prices:
+                    return BotTurn(with_hours(prices), [])
         pdf_without_photos = not portfolio and (general_products or portfolio_accepted or (tanaka and explicit_portfolio))
         if (catalog_request_can_be_answered_directly and primary_catalog in available_files
                 and (full_catalog_requested or pdf_without_photos)):
@@ -869,7 +900,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 next_step = with_catalog_question("Aquí tienes el catálogo completo.", portfolio_question)
             return BotTurn(with_hours(next_step), [primary_catalog], send_files_before_response=True,
                            follow_up_message=None if tanaka and can_close_catalog_reply else "")
-        if (portfolio and catalog_request_can_be_answered_directly
+        if (portfolio and not price_controlled and catalog_request_can_be_answered_directly
                 and (explicit_portfolio or portfolio_accepted or (not tanaka and general_products))):
             next_step = purchase_type_question if qualification_pending else "¿Qué producto te interesa?"
             reply = f"Te comparto el portafolio en fotos. {next_step}"
@@ -891,7 +922,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             # must not wait for inference or disappear because a different
             # cycle once sent this file. Combined/human/B2B requests retain the
             # existing model and escalation path.
-            requested_files = catalogs_for_customer_request(text, FILE_CATALOG, history, primary_catalog_id=primary_catalog)
+            requested_files = catalogs_for_customer_request(text, available_files, history, primary_catalog_id=primary_catalog)
             if requested_files:
                 operational_event("CATALOG_REQUEST_RESOLVED", phone=phone, stage="DIRECT_RESPONSE",
                                   reason="explicit_catalog_request", result="files_selected")
@@ -990,7 +1021,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         trigger_handoff = ai_data.get("trigger_handoff", False) and not preapproved_retail_reply
         reason = ai_data.get("handoff_reason", "Transferencia por IA")
         payment_reason = _payment_text(reason)
-        receipt_only = has_payment_review and not independent_request and not _INDEPENDENT_SUPPORT.search(payment_reason) and (
+        receipt_only = has_payment_review and not independent_request and not (
+            _INDEPENDENT_SUPPORT.search(payment_reason) or _WHOLESALE_SUPPORT.search(payment_reason)
+        ) and (
             (_PAYMENT_REVIEW_WORDS.search(payment_reason) and _PAYMENT_VERIFY_WORDS.search(payment_reason))
             or (receipt_checkout and payment_reason.strip() in {"", "transferencia por ia"})
         )
@@ -1056,6 +1089,14 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 )
 
         can_handle_payment = not is_image and not independent_request and not deterministic_b2b_reason and not presentation_reason
+        if price_controlled and can_handle_payment and not trigger_handoff and not has_payment_review and not intent:
+            selection = ai_data.get("published_price_products")
+            list_requested = ai_data.get("published_catalog_requested") is True
+            if list_requested or (isinstance(selection, list) and selection):
+                prices = price_catalog_reply(config.BUSINESS_ID, SYSTEM_INSTRUCTION, text,
+                                             list_requested=list_requested, selection=selection if isinstance(selection, list) else ())
+                if prices:
+                    return BotTurn(with_hours(prices), [])
         if can_handle_payment and (payment_reported or (intent and intent.action in {"reported", "status"})):
             if payment_status == "verified":
                 reply = "El abono está verificado. El equipo se encarga de registrar el pedido."
@@ -1155,7 +1196,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 )
                 ai_data["follow_up_message"] = ""
             elif is_link_checkout and contains_payment_coordinates(response_text):
-                response_text = "El link de pago tiene un recargo del 2,5 %. Confirmemos el importe y el enlace antes de pagar."
+                rate = link_surcharge_percent(SYSTEM_INSTRUCTION)
+                fee = f"El link de pago tiene un recargo del {str(rate).replace('.', ',')} %. " if rate is not None else ""
+                response_text = f"{fee}Confirmemos el importe y el enlace antes de pagar."
                 ai_data["follow_up_message"] = ""
             elif not is_link_checkout and (payable or wants_total or (checkout and (wants_checkout or supplied_zone_now))):
                 customer_text = current_customer_text
@@ -1190,6 +1233,19 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         elif contains_payment_coordinates(response_text) and not has_payment_review:
             response_text = "¿Por qué medio prefieres pagar? Te comparto los datos autorizados para ese medio."
             ai_data["follow_up_message"] = ""
+        if (price_controlled and contains_price(response_text) and not verified_quote
+                and not preapproved_retail_reply and response_text != catalog_reply):
+            if trigger_handoff:
+                response_text = "El equipo revisará tu consulta y te confirmará el importe."
+                if is_link_checkout and (rate := link_surcharge_percent(SYSTEM_INSTRUCTION)) is not None:
+                    response_text += f" El enlace de pago tiene un recargo del {str(rate).replace('.', ',')} %."
+            elif config.BUSINESS_ID == "briosos":
+                response_text = "Todavía no tengo un precio confirmado. ¿Qué producto o servicio te interesa consultar?"
+            else:
+                response_text = "Para confirmar el precio vigente, ¿qué producto y presentación te interesa?"
+            ai_data["follow_up_message"] = ""
+            operational_event("UNVERIFIED_PRICE_SUPPRESSED", phone=phone, stage="CHECKOUT",
+                              reason="model_price_requires_tariff", result="clarification")
 
         # A greeting by itself can never satisfy a handoff rule. Keep this deterministic
         # so a model classification error cannot pause a newly resolved conversation.
@@ -1286,6 +1342,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             print(f"[IA HANDOFF TRIGGERED] Razón: {reason}")
             pause_bot_for_handoff(phone, reason)
         follow_up_message = str(ai_data.get("follow_up_message") or "").strip() if "follow_up_message" in ai_data else None
+        if price_controlled and contains_price(follow_up_message):
+            follow_up_message = ""
         if not handoffs_enabled and follow_up_message and _bot_only_customer_response(follow_up_message) != follow_up_message:
             follow_up_message = ""
         try:

@@ -838,7 +838,7 @@ def format_and_save_si(body: SaveRequest, client_name: str | None = Query(None),
         resolved_client_name = validate_deployment_client(resolved_client_name)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
-    if body.skip_format:
+    if body.skip_format or resolved_client_name in {"tanaka", "velvet", "briosos"}:
         return _commit_system_instruction(github, resolved_client_name, body.draft_si)
 
     job_id = str(uuid.uuid4())

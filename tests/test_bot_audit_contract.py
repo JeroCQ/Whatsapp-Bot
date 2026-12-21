@@ -195,12 +195,15 @@ def test_new_customer_request_is_not_cancelled_by_historical_delivery(routed_bot
     if route.module.config.BUSINESS_ID == "tanaka" and question == "Qué productos tienes?":
         assert not turn.requested_files and turn.response.endswith(route.module.TANAKA_PRODUCTS_OFFER)
         return
+    if route.module.config.BUSINESS_ID in {"tanaka", "velvet", "briosos"}:
+        assert turn.response and not turn.requested_files
+        return
     assert turn.requested_files == [identity]
     assert turn.send_files_before_response
 
 
 @pytest.mark.parametrize("routed_bot", ["tanaka"], indirect=True)
-def test_tanaka_photo_portfolio_keeps_complete_pdf_accessible(routed_bot, monkeypatch):
+def test_tanaka_portfolio_requests_keep_the_sales_flow_using_published_prices(routed_bot, monkeypatch):
     from file_catalog import PresavedFile
     from observability import message_trace
 
@@ -219,10 +222,7 @@ def test_tanaka_photo_portfolio_keeps_complete_pdf_accessible(routed_bot, monkey
             assert not turn.requested_files and turn.response.endswith(module.TANAKA_PRODUCTS_OFFER)
         for message in ("Mándame el portafolio", "¿Me envías las fotos?"):
             turn = module.process_message_logic("57300", message)
-            assert turn.requested_files == list(photos)
-            assert turn.photo_portfolio and turn.send_files_before_response
-            assert turn.response.count("?") == 1
-            assert turn.response in {module.TANAKA_PORTFOLIO_NEXT_STEP, module.TANAKA_PORTFOLIO_TODAY}
+            assert not turn.requested_files and "Precios al detal vigentes" in turn.response
         with message_trace(ad_topic="general"):
             turn = module.process_message_logic("57300", "¡Hola! Quiero más información")
         assert not turn.requested_files and turn.response.endswith(module.TANAKA_PRODUCTS_OFFER)
@@ -230,14 +230,13 @@ def test_tanaka_photo_portfolio_keeps_complete_pdf_accessible(routed_bot, monkey
             {"role": "model", "content": turn.response}, {"role": "user", "content": "Sí, porfa"},
         ])
         accepted = module.process_message_logic("57300", "Sí, porfa")
-        assert accepted.requested_files == list(photos) and accepted.send_files_before_response
+        assert not accepted.requested_files and "Precios al detal vigentes" in accepted.response
         assert accepted.follow_up_message is None and accepted.response.endswith("?")
         location = module.process_message_logic("57300", "Hola 👋 están en Cali?")
         assert location.response == "Estamos en Cali, ¿y tú?" and not location.requested_files
         for message in ("¿Qué más tienen?", "Mándame el catálogo completo", "¿Me envías el PDF?"):
             turn = module.process_message_logic("57300", message)
-            assert turn.requested_files == [pdf]
-            assert not turn.photo_portfolio
+            assert not turn.requested_files and "Precios al detal vigentes" in turn.response
 
     for message, selected in (
         ("¿Cuánto vale el yogur de frutos rojos?", [pdf]),
@@ -246,9 +245,7 @@ def test_tanaka_photo_portfolio_keeps_complete_pdf_accessible(routed_bot, monkey
         ("Hola, me interesa conocer el surtido inicial", list(reversed(photos))),
     ):
         turn = route(message, {"response": "Respuesta de prueba", "requested_files": selected})
-        assert turn.requested_files == (list(photos) if len(selected) > 2 else selected)
-        if selected:
-            assert turn.send_files_before_response and turn.response.count("?") == 1
+        assert not turn.requested_files
     for incoming, reply, questions in (
         ("Quiero empanadas", "¿Las prefieres de cambray o de plátano maduro?", 1),
         ("Quiero empanadas", "Confírmame cuántas cajas quieres.", 0),
@@ -262,7 +259,7 @@ def test_tanaka_photo_portfolio_keeps_complete_pdf_accessible(routed_bot, monkey
         "trigger_handoff": True,
     })
     assert "$23.000" in turn.response and "$99.000" not in turn.response
-    assert turn.requested_files == [photos[2]]
+    assert not turn.requested_files
     assert pauses == []
 
 
@@ -334,7 +331,8 @@ def test_tanaka_link_checkout_preserves_surcharge_and_manual_link_request(routed
     handoff_reason = "Solicitar al equipo un link de pago"
     reply = "El total con link de pago es $32.800, incluido el recargo de $800 (2,5 %). Voy a pedir el enlace al equipo."
     turn = route("¿Puedo pagar por link?", {"response": reply, "trigger_handoff": True, "handoff_reason": handoff_reason})
-    assert reply in turn.response
+    assert "$32.800" not in turn.response and "$800" not in turn.response
+    assert "2,5 %" in turn.response
     assert turn.handoff_reason == handoff_reason and len(pauses) == 1
 
 
@@ -464,8 +462,10 @@ def test_explicit_catalog_request_sends_again_without_inference_or_historic_deli
 
     turn = module.process_message_logic("57300", text)
 
-    assert turn.requested_files == ["catalogo_general"]
-    assert turn.send_files_before_response
+    if module.config.BUSINESS_ID == "memos":
+        assert turn.requested_files == ["catalogo_general"] and turn.send_files_before_response
+    else:
+        assert not turn.requested_files and turn.response
     assert not turn.handoff_requested
     assert pauses == []
 

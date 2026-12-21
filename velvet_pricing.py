@@ -9,6 +9,7 @@ from decimal import Decimal
 from pydantic import BaseModel, Field, ValidationError
 
 from black_week import END, START
+from price_catalog import link_surcharge_percent, published_rows
 
 
 class VelvetLine(BaseModel):
@@ -39,7 +40,6 @@ class _Product:
     kind: str
 
 
-_TARIFF_ROW = re.compile(r"^\|\s*([^|\n]+?)\s*\|\s*([^|\n]+?)\s*\|\s*\$([\d.]+)\s*\|[^|\n]+\|", re.M)
 _MOCHI_SIZES = {"seis": 6, "doce": 12, "veinticuatro": 24, "6": 6, "12": 12, "24": 24}
 _MOCHI_PACK = re.compile(r"\b(?:cajas?\s+(?:x\s*|de |por |con )|x\s*)(6|12|24|seis|doce|veinticuatro)\b|"
                          r"\b(6|12|24|seis|doce|veinticuatro)\s*(?:mochis?\b|unidades?\b|$)")
@@ -69,11 +69,14 @@ def _cop(amount: int | Decimal) -> str:
 
 
 def _approved_prices(instruction: str) -> dict[str, _Product]:
-    table = instruction.split("### Maquila por mayor", 1)[0]
     products = {_normalize(name): _Product(
         re.sub(r"\bVEVET\b", "VELVET", name, flags=re.I), int(price.replace(".", "")),
         "mochi_unit" if "solo presencial" in _normalize(name) else "mochi_box" if _normalize(category) == "mochis" else "cake",
-    ) for category, name, price in _TARIFF_ROW.findall(table)}
+    ) for category, name, price, _ in published_rows(instruction)}
+    table_sizes = {}
+    for product in products.values():
+        if signature := _traditional_cake_size(product.name):
+            table_sizes[signature] = product
     recipes = instruction.partition("### Tortas Tradicionales")[2].partition("### Toppers Decorativos")[0]
     names = []
     for line in recipes.splitlines():
@@ -85,11 +88,33 @@ def _approved_prices(instruction: str) -> dict[str, _Product]:
             presentation = price[1][price[1].find("(") + 1:].rstrip(")").lower()
             for name in names:
                 label = f"{name} {presentation}"
-                # The active table takes priority over matching earlier text.
-                products.setdefault(_normalize(label), _Product(label, int(price[2].replace(".", "")), "cake"))
+                # Different catalogue labels for the same cake and size share the table price.
+                canonical = table_sizes.get(_traditional_cake_size(label))
+                products.setdefault(_normalize(label), canonical or _Product(label, int(price[2].replace(".", "")), "cake"))
     products.update({_normalize(name): _Product(name, int(price.replace(".", "")), "cake")
                      for name, price in _PERSONAL_PRICE.findall(recipes)})
     return products
+
+
+def _traditional_cake_size(name):
+    text = _normalize(name)
+    if not text.startswith("torta ") or re.search(r"tres leches|almendras|sin gluten|sin azucar|keto", text):
+        return None
+    flavor = re.match(r"torta (?:de )?(red velvet|chocolate|naranja)", text)
+    if not flavor:
+        return None
+    size = _SIZE.search(text)
+    if not size:
+        return None
+    portions = size[1].split("-")[-1] if size[1] else "personal"
+    return flavor[1], portions
+
+
+def catalog_prices(instruction):
+    return [
+        ("Mochis" if product.kind.startswith("mochi") else "Pastelería", product.name, f"{product.unit_cop:,}".replace(",", "."))
+        for product in dict.fromkeys(_approved_prices(instruction).values())
+    ]
 
 
 def _mochi_size(text: str) -> int | None:
@@ -208,21 +233,33 @@ def quote_velvet_checkout(
     freight_review = destination != "Recogida" and kinds != {"mochi_box"}
     if freight_review:
         if kinds == {"cake"}:
-            estimate = "desde $30.000" if destination in {"Pance", "Ciudad Jardín"} else "entre $15.000 y $25.000 aproximadamente"
-            lines.append(f"Domicilio en carro por separado: {estimate}. El equipo debe confirmar la tarifa.")
+            area = "Pance y Ciudad Jardín" if destination in {"Pance", "Ciudad Jardín"} else "Cali"
+            block = instruction.partition("### B. Tarifas Domicilio Tortas")[2].split("## Condiciones", 1)[0]
+            estimate = re.search(rf"\*\*{area}:\*\* ([^\n]+)", block)
+            if estimate:
+                lines.append(f"Domicilio en carro por separado: {estimate[1].rstrip('.')}. El equipo debe confirmar la tarifa.")
+            else:
+                lines.append("El equipo debe confirmar la tarifa del domicilio en carro.")
         else:
             lines.append("El equipo debe confirmar el domicilio de este pedido combinado por separado.")
         return VelvetQuote("\n".join(lines), None, True, items, destination), ""
     amount = Decimal(subtotal)
     if payment_link:
-        surcharge = amount * Decimal("0.025")
-        lines.append(f"Recargo por link (2,5 %): {_cop(surcharge)}")
+        rate = link_surcharge_percent(instruction)
+        if rate is None:
+            lines.append("El equipo debe confirmar el recargo antes de compartir el enlace.")
+            return VelvetQuote("\n".join(lines), None, True, items, destination), ""
+        surcharge = amount * rate / 100
+        lines.append(f"Recargo por link ({str(rate).replace('.', ',')} %): {_cop(surcharge)}")
         amount += surcharge
         lines.append(f"Total por link: {_cop(amount)} COP")
     else:
         lines.append(f"Total de productos: {_cop(amount)} COP")
     if destination == "Cali":
-        lines.append("Domicilio por plataforma: entre $5.000 y $10.000 aprox. Se paga al repartidor al recibir.")
+        block = instruction.partition("### A. Domicilio de cajas de Mochis")[2].split("### B.", 1)[0]
+        estimate = re.search(r"estimado de (\$[\d.]+) a (\$[\d.]+) COP", block, re.I)
+        detail = f"entre {estimate[1]} y {estimate[2]} aprox. " if estimate else ""
+        lines.append(f"Domicilio por plataforma: {detail}Se paga al repartidor al recibir.")
     elif destination != "Recogida":
         lines.append("El domicilio se paga al repartidor. El equipo puede confirmar la cobertura de tu zona.")
         return VelvetQuote("\n".join(lines), None, True, items, destination), ""
