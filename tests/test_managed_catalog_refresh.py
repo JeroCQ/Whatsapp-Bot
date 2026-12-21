@@ -56,7 +56,9 @@ def catalog_database(monkeypatch):
 def test_real_catalog_refresh_tracks_isolated_add_replace_and_delete(catalog_database, monkeypatch, business):
     state, bot, _database = catalog_database
     monkeypatch.setattr(main.config, "BUSINESS_ID", business)
-    own = {"business_id": business, "catalog_id": "catalogo_general", "public_name": "Versión inicial",
+    file_id = "ficha_general" if business == "memos" else "catalogo_general"
+    new_id = "ficha_nueva" if business == "memos" else "catalogo_nuevo"
+    own = {"business_id": business, "catalog_id": file_id, "public_name": "Versión inicial",
            "description": "Portafolio", "filename": f"{business}/catalogo_general.pdf", "media_type": "document"}
     foreign = dict(own, business_id="another_brand", catalog_id="catalogo_ajeno")
     pending = dict(own, catalog_id="catalogo_pendiente", filename=None)
@@ -64,20 +66,30 @@ def test_real_catalog_refresh_tracks_isolated_add_replace_and_delete(catalog_dat
     state.filters.clear()
 
     first = dict(bot.refresh_managed_catalogs(strict=True))
-    assert set(first) == {"catalogo_general"}
-    assert first["catalogo_general"].default_caption == "Versión inicial"
+    assert set(first) == {file_id}
+    assert first[file_id].default_caption == "Versión inicial"
 
     state.rows = [dict(own, public_name="Nueva versión"), foreign, pending]
     second = dict(bot.refresh_managed_catalogs(strict=True))
-    assert second["catalogo_general"].default_caption == "Nueva versión"
+    assert second[file_id].default_caption == "Nueva versión"
 
-    state.rows = [dict(own, catalog_id="catalogo_nuevo"), foreign, pending]
+    state.rows = [dict(own, catalog_id=new_id), foreign, pending]
     third = dict(bot.refresh_managed_catalogs(strict=True))
-    assert set(third) == {"catalogo_nuevo"}
+    assert set(third) == {new_id}
 
     state.rows = [foreign]
     assert bot.refresh_managed_catalogs(strict=True) == {}
     assert state.filters == [business] * 4
+
+
+def test_memos_static_price_catalog_is_hidden_from_automation_and_retries(catalog_database, monkeypatch):
+    state, bot, _ = catalog_database
+    state.rows = [{"business_id": "memos", "catalog_id": "catalogo_memo_s", "public_name": "Catálogo",
+                   "description": "Catálogo", "filename": "memos/catalogo_memo_s.jpg", "media_type": "image"}]
+    assert bot.refresh_managed_catalogs(strict=True) == {}
+    monkeypatch.setattr(main, "post", lambda *args, **kwargs: pytest.fail("Retired catalog must never reach Meta"))
+    assert not main.send_presaved_file("57300", "catalogo_memo_s")
+    assert main.recover_catalog_delivery("57300", "catalogo_memo_s")["status"] == "retired_price_catalog"
 
 
 def test_strict_command_refresh_propagates_database_failure_without_using_cached_catalog(catalog_database):

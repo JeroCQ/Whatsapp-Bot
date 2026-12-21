@@ -3,11 +3,30 @@ from pathlib import Path
 
 import pytest
 
-from memos_pricing import quote_memos as quote, wholesale_tariff
+from memos_pricing import memo_price_list, memo_quote_unchanged, quote_memos as quote, wholesale_tariff
 
 
 INSTRUCTION = (Path(__file__).resolve().parents[1] / "src/clients/memos/system_instruction.txt").read_text(encoding="utf-8")
 quote_memos = partial(quote, instruction=INSTRUCTION)
+
+
+def test_memo_live_price_list_distinguishes_tiers_and_reads_the_same_price():
+    # The retired storefront advertised mozzarella tajada at $11.500 for 500 g.
+    full = memo_price_list("Catálogo al detal", INSTRUCTION, 300000, full_catalog=True)
+    assert "Mozzarella tajado, 5 libras: $59.000" in full and "$11.500" not in full
+    draft = INSTRUCTION.replace("$27.000 por 1.000 g.", "$29.000 por 1.000 g.")
+    retail = memo_price_list("¿A cómo el Costeño al detal?", draft, 300000)
+    wholesale = memo_price_list("¿A cómo el Costeño al por mayor?", draft, 300000)
+    quote = quote_memos("Quiero 12 kilos de Costeño para recoger", instruction=draft)
+    assert "$25.000" in retail and "$29.000" not in retail
+    assert "$29.000" in wholesale and quote.total_cop == 348000
+
+
+def test_memo_saved_quote_cannot_be_reused_after_a_new_quantity_or_delivery():
+    later_turn = [{"id": 2, "role": "user", "content": "Ahora quiero cinco kilos"}]
+    assert not memo_quote_unchanged("¿Cuánto pago?", later_turn, 1)
+    assert not memo_quote_unchanged("Para recoger", [], 1)
+    assert memo_quote_unchanged("¿Cuánto pago?", [], 1)
 
 
 def test_approved_memos_rates_and_fulfillment_gate():

@@ -65,7 +65,7 @@ _ITEM_RE = re.compile(
     rf"(?P<quantity>{_QUANTITY})\s*(?:de\s+)?(?P<product>{_PRODUCT})"
     rf"|(?P<reverse_product>{_PRODUCT})\s*(?:(?:de|x)\s*|:\s*)?(?P<reverse_quantity>{_QUANTITY})"
 )
-_RATE = re.compile(r"\b(?:que\s+precio|precio|cuanto\s+(?:vale|cuesta|sale|salen|cobran)|a\s+como|tarifa|cotiza\w*)\b")
+_RATE = re.compile(r"\b(?:precios?|valor|cuanto\s+(?:vale|cuesta|sale|salen|cobran|el|la)|a\s+como|tarifa|cotiza\w*)\b")
 _TOTAL = re.compile(r"\b(?:total|cuanto\s+(?:es|queda|debo|pago|transfiero)|sum(?:a|ame)|"
                     r"a\s+(?:donde|que\s+cuenta)\s+(?:pago|transfiero|hago\s+la\s+transferencia)|"
                     r"datos\s+de\s+pago|cuenta\s+para\s+transferir)\b")
@@ -83,10 +83,32 @@ _PICKUP = re.compile(r"\b(?:recojo|retiro|paso\s+(?:a\s+recoger|por\s+el\s+pedid
 _DELIVERY = re.compile(rf"\b(?:domicilio|envio|entrega|envi\w*|mand\w*|para\s+(?:cali|{_REGION}))\b")
 _WHOLESALE_QUERY = re.compile(r"\b(?:al\s+por\s+mayor|mayorista\w*|por\s+mayor)\b")
 _RETAIL_QUERY = re.compile(r"\b(?:al\s+detal|al\s+detalle|menudeo)\b")
+_CATALOG_QUERY = re.compile(r"\b(?:catalogos?|portafolio|lista(?:do)? de (?:precios|productos)|tarifario)\b")
+_EXCLUDE_CATALOG_CONTEXT = re.compile(r"\b(?:ingredientes?|alergenos?|ficha tecnica)\b")
+_SPOKEN_NUMBERS = dict(zip("un una uno dos tres cuatro cinco seis siete ocho nueve diez".split(),
+                          (1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)))
+_SPOKEN_QUANTITY = re.compile(rf"\b({'|'.join(_SPOKEN_NUMBERS)})\b(?=\s+{_UNIT}\b)")
+_MONEY_IN_TEXT = re.compile(
+    r"\$\s*\d|\bCOP\s*\d|\b\d[\d.,]*\s*(?:pesos|COP|mil)\b|"
+    r"\b(?:diez|once|doce|trece|catorce|quince|dieci\w+|veinte|veinti\w+|treinta|cuarenta|"
+    r"cincuenta|sesenta|setenta|ochenta|noventa|cien|ciento|doscientos)\s+(?:y\s+\w+\s+)?mil\b|"
+    r"(?<![\w.,])\d{1,3}(?:[.,]\d{3})+\b(?!\s*(?:g(?:ramos?)?|kgs?|libras?|ml|l)\b)|"
+    r"\b(?:precio|total|subtotal|vale|cuesta|queda en|precio de|paga|a|por)\s*[:=]?\s*"
+    r"(?:\d{4,9}|\d{1,3}\s+\d{3})\b(?!\s*(?:g(?:ramos?)?|kgs?|libras?|ml|l)\b)",
+    re.I,
+)
+
+def memo_static_catalog(file_id):
+    """Uploaded sales catalogs have no link to the published price rows."""
+    return bool(re.match(r"^(?:catalogo|portafolio|tarifario|lista_de_precios)(?:_|$)", file_id))
 
 
 def _normal(value):
     return unicodedata.normalize("NFKD", value or "").encode("ascii", "ignore").decode().lower()
+
+
+def _order_text(value):
+    return _SPOKEN_QUANTITY.sub(lambda match: str(_SPOKEN_NUMBERS[match[1]]), _normal(value))
 
 
 def _product(value):
@@ -235,6 +257,62 @@ def _prices(presentations):
     return "; ".join(f"{p.product}, {p.label}: {_money(p.price)}" for p in presentations)
 
 
+def memo_contains_price(text):
+    return bool(_MONEY_IN_TEXT.search(str(text or "").replace("*", "")))
+
+
+def memo_price_catalog_requested(text):
+    current = _order_text(text)
+    return bool(_CATALOG_QUERY.search(current) and not _HUMAN.search(current)
+                and not _EXCLUDE_CATALOG_CONTEXT.search(current) and not re.search(_QUANTITY, current))
+
+
+def memo_price_list(text, instruction, minimum_cop, *, full_catalog=False):
+    """Render current unit prices, without treating a price list as an order."""
+    current = _order_text(text)
+    if _HUMAN.search(current):
+        return ""
+    products = tuple(dict.fromkeys(_product(match[0]) for match in _PRODUCT_RE.finditer(current)))
+    if not full_catalog and (not products or not _RATE.search(current) or re.search(_QUANTITY, current)):
+        return ""
+    try:
+        retail = retail_tariff(instruction)
+        wholesale = wholesale_tariff(instruction)
+    except ValueError:
+        return ""
+    if not full_catalog:
+        if "mozzarella" in products:
+            products += _MOZZARELLA_CHOICES
+        retail = {product: retail[product] for product in products if product in retail}
+        wholesale = {product: wholesale[product] for product in products if product in wholesale}
+
+    def lines(tariff):
+        return "\n".join(f"• {_prices(presentations)}" for presentations in tariff.values())
+
+    sections = []
+    if retail and not _WHOLESALE_QUERY.search(current):
+        sections.append("*Precios al detal*\n" + lines(retail))
+    if wholesale and not _RETAIL_QUERY.search(current):
+        sections.append(f"*Precios al por mayor desde {_money(minimum_cop)} en productos*\n" + lines(wholesale))
+    if not sections:
+        return ""
+    return "\n\n".join([*sections, "¿Qué presentación y cantidad necesitas?"])
+
+
+def memo_quote_unchanged(text, history, anchor_id):
+    """A later selection, destination or cart edit invalidates reuse."""
+    def changes_order(value):
+        current = _order_text(value)
+        return bool(_CHANGED.search(current) or _PRODUCT_RE.search(current)
+                    or re.search(_QUANTITY, current) or _PICKUP.search(current)
+                    or _CITY.search(current))
+
+    return not changes_order(text) and not any(
+        changes_order(row.get("content")) for row in history
+        if row.get("role") == "user" and type(row.get("id")) is int and row["id"] > anchor_id
+    )
+
+
 def _choose_mozzarella(minimum, tariff):
     choices = tuple(tariff[name][0] for name in _MOZZARELLA_CHOICES)
     return MemoQuote(f"Al por mayor, el bloque de 5 libras está así: {_prices(choices)}. "
@@ -290,10 +368,10 @@ def _delivery(destination_text, subtotal, policy):
 
 def quote_memos(text, *, instruction, historical_customer_text="", minimum_cop=300000) -> MemoQuote | None:
     """Quote only explicit product/quantity evidence. A subtotal never implies a payable total."""
-    current = _normal(text)
+    current = _order_text(text)
     if not current or _HUMAN.search(current) or _AMBIGUOUS.search(current):
         return None
-    historical = _normal(historical_customer_text)
+    historical = _order_text(historical_customer_text)
     cart = current
     bare_reply = current.strip(" .,!¡¿?")
     city_reply = _CITY.fullmatch(bare_reply.removeprefix("en "))
