@@ -393,11 +393,9 @@ def quote_and_clarification(draft, instruction, customer_text, now, *, history=(
 
 
 def _retail_tariff(instruction):
-    return {name: (category, price) for category, name, price in re.findall(
-        r"^\|\s*([^|\n]+?)\s*\|\s*([^|\n]+?)\s*\|\s*\$([\d.]+)\s*\|[^|\n]+\|",
-        instruction.split("### Maquila por mayor", 1)[0],
-        re.M,
-    )}
+    from price_catalog import published_rows
+
+    return {name: (category, price) for category, name, price, _ in published_rows(instruction)}
 
 
 def _delivery_selection(destination, rates):
