@@ -18,6 +18,7 @@ Después de editar, prueba como mínimo: saludo inicial neutral, cliente recurre
   * `catalogo_mochis_mayorista` a **Catálogo Mochis Al Por Mayor**.
   * Usa exclusivamente estos IDs en `requested_files`.
 * **Selección de catálogo:**
+  * Usa las tablas de este archivo para la lista de precios vigente. Chatty calcula los importes de la cotización y sustituye el envío de los catálogos comerciales impresos por la lista vigente. Las instrucciones de selección de línea siguen aplicando.
   * En el primer contacto preséntate y pregunta en el mismo mensaje si desea tortas o mochis. **No adjuntes todavía ningún catálogo** si el cliente solo saludó o pidió información general sin escoger línea.
   * Si escoge o pregunta por tortas/postres, adjunta `catalogo_tortas`.
   * Si escoge o pregunta por mochis al detal, adjunta `catalogo_mochis`.
