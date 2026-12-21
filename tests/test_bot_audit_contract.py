@@ -195,6 +195,9 @@ def test_new_customer_request_is_not_cancelled_by_historical_delivery(routed_bot
     if route.module.config.BUSINESS_ID == "tanaka" and question == "Qué productos tienes?":
         assert not turn.requested_files and turn.response.endswith(route.module.TANAKA_PRODUCTS_OFFER)
         return
+    if route.module.config.BUSINESS_ID == "memos":
+        assert not turn.requested_files and "*Precios al detal*" in turn.response
+        return
     assert turn.requested_files == [identity]
     assert turn.send_files_before_response
 
@@ -373,6 +376,36 @@ def test_memos_checkout_uses_the_published_wholesale_tariff(routed_bot):
     assert not pauses
 
 
+@pytest.mark.parametrize("routed_bot", ["memos"], indirect=True)
+def test_memos_verifies_prices_when_the_model_omits_checkout_intent(routed_bot):
+    route, _ = routed_bot
+    turn = route("Quiero dos kilos de cuajada para recoger", {
+        "response": "El total es $29.000.", "follow_up_message": "¿Te aparto el pedido de $29.000?",
+    })
+    assert "$36.000" in turn.response and "$29.000" not in turn.response
+    assert not turn.follow_up_message
+
+
+@pytest.mark.parametrize("routed_bot", ["memos"], indirect=True)
+def test_memos_drops_unverified_price_from_chat_and_reminder(routed_bot):
+    route, _ = routed_bot
+    turn = route("Es la que te comenté, gracias", {
+        "response": "Sale a veintitrés mil.", "follow_up_message": "¿Te la separo por 23.000?",
+    })
+    assert "vigente" in turn.response and "veintitrés" not in turn.response
+    assert turn.follow_up_message == ""
+
+
+@pytest.mark.parametrize("routed_bot", ["memos"], indirect=True)
+def test_memos_semantic_catalog_request_still_uses_the_published_table(routed_bot):
+    route, _ = routed_bot
+    turn = route("Enséñame todo lo que puedo conseguir allá", {
+        "response": "Aquí tienes las opciones", "show_memo_catalog": True, "requested_files": ["catalogo_memos"],
+    })
+    assert "Mozzarella tajado, 5 libras: $59.000" in turn.response
+    assert not turn.requested_files
+
+
 @pytest.mark.parametrize("reason", ["", "B2B_HIGH_VALUE: subtotal de productos desde $300.000 COP", "Pedido mayorista"])
 def test_memos_wholesale_quotes_continue_without_a_handoff(routed_bot, monkeypatch, reason):
     route, pauses = routed_bot
@@ -384,8 +417,9 @@ def test_memos_wholesale_quotes_continue_without_a_handoff(routed_bot, monkeypat
         "purchase_subtotal_cop": 312000, "follow_up_message": "¿Te preparo los seis bloques?",
     })
     assert not turn.handoff_requested
-    assert "$312.000" in turn.response
-    assert turn.follow_up_message == "¿Te preparo los seis bloques?"
+    assert all(price in turn.response for price in ("$51.000", "$52.000", "$53.000"))
+    assert "$312.000" not in turn.response
+    assert turn.follow_up_message == ""
     assert pauses == []
     assert saved[-1]["tipo_cliente"] == "mayorista"
     assert saved[-1]["minimo_mayorista_confirmado_cop"] == 300000
@@ -479,7 +513,8 @@ def test_simple_catalog_request_still_resolves_automatically(routed_bot):
     route, pauses = routed_bot
     turn = route("Mándame el catálogo", {"response": "Aquí tienes", "trigger_handoff": True,
         "handoff_reason": "Catálogo no disponible", "requested_files": []})
-    assert turn.requested_files == ["catalogo_memos"]
+    assert not turn.requested_files
+    assert "Precios al detal" in turn.response and "Precios al por mayor" in turn.response
     assert not turn.handoff_requested
     assert pauses == []
 
@@ -505,8 +540,11 @@ def test_explicit_catalog_request_sends_again_without_inference_or_historic_deli
 
     turn = module.process_message_logic("57300", text)
 
-    assert turn.requested_files == ["catalogo_general"]
-    assert turn.send_files_before_response
+    if module.config.BUSINESS_ID == "memos":
+        assert not turn.requested_files and "Precios al detal" in turn.response
+    else:
+        assert turn.requested_files == ["catalogo_general"]
+        assert turn.send_files_before_response
     assert not turn.handoff_requested
     assert pauses == []
 

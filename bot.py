@@ -35,7 +35,10 @@ from conversation_quality import (
 )
 from receipt_checkout import ACKNOWLEDGEMENT, last_receipt_collection, remaining_delivery_fields
 from velvet_pricing import VelvetCheckout, quote_velvet_checkout
-from memos_pricing import quote_memos
+from memos_pricing import (
+    memo_contains_price, memo_price_catalog_requested, memo_price_list, memo_quote_unchanged,
+    memo_static_catalog, quote_memos,
+)
 from conversation_summary import compact_order_summary, merge_customer_facts, supplied_customer_facts
 from crm.crm_service.checkout_facts import requested_service_date
 from gemini_errors import (
@@ -204,6 +207,10 @@ class VelvetCheckoutResponse(BotResponse):
 
 
 class MemoCheckoutResponse(QualifiedPurchaseResponse):
+    show_memo_catalog: bool = Field(
+        default=False,
+        description="El cliente quiere explorar el catálogo o una lista general de precios, sin pedir liquidar o pagar un pedido.",
+    )
     memo_order_evidence: list[str] = Field(
         default_factory=list, max_length=10,
         description="Mensajes completos y literales del cliente que respaldan las cantidades vigentes y la modalidad o ciudad del pedido de Memo's. Omite productos de consultas o pedidos anteriores.",
@@ -291,17 +298,12 @@ def refresh_managed_catalogs(*, strict=False) -> dict[str, PresavedFile]:
     """Merge Lovable-managed metadata in place so senders see additions immediately."""
     rows = get_catalog_assets(raise_on_error=True) if strict else get_catalog_assets()
     refreshed = load_file_catalog(config.PRESAVED_FILES_JSON, "PRESAVED_FILES_JSON")
-    if not rows:
-        if "catalogo_pdf" in refreshed:
-            refreshed["catalogo_pdf"] = replace(refreshed["catalogo_pdf"], link=config.catalog_public_url())
-        FILE_CATALOG.clear()
-        FILE_CATALOG.update(refreshed)
-        return FILE_CATALOG
-    merge_managed_catalogs(
-        refreshed,
-        rows,
-        lambda file_id: config.catalog_public_url(catalog_id=file_id),
-    )
+    if rows:
+        merge_managed_catalogs(refreshed, rows, lambda file_id: config.catalog_public_url(catalog_id=file_id))
+    elif "catalogo_pdf" in refreshed:
+        refreshed["catalogo_pdf"] = replace(refreshed["catalogo_pdf"], link=config.catalog_public_url())
+    if config.BUSINESS_ID == "memos":
+        refreshed = {file_id: file for file_id, file in refreshed.items() if not memo_static_catalog(file_id)}
     FILE_CATALOG.clear()
     FILE_CATALOG.update(refreshed)
     return FILE_CATALOG
@@ -499,6 +501,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
     current_message_json = serialize_current_message(text)
     colombia_time = colombia_now.strftime("%A %Y-%m-%d, %H:%M")
     policy = load_business_policy(config.BUSINESS_ID)
+    memo_minimum = policy.wholesale_minimum_cop or 300_000
     local = colombia_now.astimezone(policy.timezone)
     requested_day = requested_service_date(text, current_trace().get("received_at") or local) if not is_image else None
     notice = policy.closed_reply_notice
@@ -865,6 +868,11 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         catalog_request_can_be_answered_directly = not is_image and (
             not qualification_pending or opening_without_context
         )
+        if memos and not is_image and not has_payment_review and not independent_request:
+            wants_catalog = memo_price_catalog_requested(text) or requests_general_products(text)
+            prices = memo_price_list(text, SYSTEM_INSTRUCTION, memo_minimum, full_catalog=wants_catalog)
+            if prices:
+                return BotTurn(with_hours(prices), [], follow_up_message="¿Te ayudo a escoger la presentación para tu pedido?")
         general_products = pdf_fallback and requests_general_products(text)
         full_catalog_requested = pdf_fallback and requests_full_catalog_pdf(text)
         explicit_portfolio = requests_photo_portfolio(text) or (tanaka and requests_tanaka_product_photos(text))
@@ -969,9 +977,13 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         memo_quote = None
         catalog_reply = ""
         catalog_order = None
-        if (not is_image and not has_payment_review and not independent_request and intent
-                and intent.action in {"amount", "quote", "destination", "select_method"}):
-            if (velvet or memos) and catalog_snapshot and intent.cart_unchanged and intent.method != "link":
+        proposed_memo_price = memos and memo_contains_price(ai_data.get("response"))
+        quote_intent = intent and intent.action in {"amount", "quote", "destination", "select_method"}
+        if not is_image and not has_payment_review and not independent_request and (quote_intent or proposed_memo_price):
+            can_reuse = catalog_snapshot and quote_intent and intent.cart_unchanged and intent.method != "link"
+            if can_reuse and memos:
+                can_reuse = memo_quote_unchanged(text, active_history, catalog_snapshot["anchor_id"])
+            if (velvet or memos) and can_reuse:
                 catalog_order = catalog_snapshot
                 catalog_reply = catalog_order["quote"]
             elif velvet:
@@ -991,7 +1003,7 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 evidence = scoped_memo_evidence(active_history, ai_data.get("memo_order_evidence") or [])
                 # The calculator receives only customer statements, never the model's prices or totals.
                 memo_quote = quote_memos(text, instruction=SYSTEM_INSTRUCTION, historical_customer_text=evidence,
-                                         minimum_cop=policy.wholesale_minimum_cop or 300_000)
+                                         minimum_cop=memo_minimum)
                 if memo_quote:
                     catalog_reply = memo_quote.reply
                     if memo_quote.payable:
@@ -1000,7 +1012,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                             memo_quote.items, destination, memo_quote.total_cop, catalog_reply,
                             SYSTEM_INSTRUCTION, active_history, catalog_snapshot,
                         )
-            if (velvet or memos) and catalog_snapshot and not catalog_order and not intent.cart_unchanged:
+            if ((velvet or memos) and catalog_snapshot and not catalog_order
+                    and (not intent or not intent.cart_unchanged or (memos and not can_reuse))):
                 remembered_data.pop("_catalog_checkout", None)
                 remembered_data.pop("_chatty_checkout", None)
                 update_conversation_memory(phone, remembered_data, remembered_order, **memory_fence)
@@ -1008,6 +1021,9 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
         response_text = preapproved_retail_reply or ai_data.get("response", "")
         trigger_handoff = ai_data.get("trigger_handoff", False) and not preapproved_retail_reply
         reason = ai_data.get("handoff_reason", "Transferencia por IA")
+        if (memo_quote and policy.standard_wholesale_self_service and not independent_request
+                and (reason.startswith("B2B_HIGH_VALUE:") or _payment_text(reason).strip(" .") == "pedido mayorista")):
+            trigger_handoff, reason = False, ""
         payment_reason = _payment_text(reason)
         independent_reason = _INDEPENDENT_SUPPORT.search(payment_reason) or _WHOLESALE_SUPPORT.search(payment_reason)
         receipt_only = has_payment_review and not independent_request and not independent_reason and (
@@ -1076,6 +1092,11 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 )
 
         can_handle_payment = not is_image and not independent_request and not deterministic_b2b_reason and not presentation_reason
+        if (memos and can_handle_payment and not has_payment_review and not trigger_handoff
+                and not quote_intent and ai_data.get("show_memo_catalog") is True):
+            prices = memo_price_list(text, SYSTEM_INSTRUCTION, memo_minimum, full_catalog=True)
+            if prices:
+                return BotTurn(with_hours(prices), [], follow_up_message="¿Te ayudo a escoger la presentación para tu pedido?")
         if can_handle_payment and (payment_reported or (intent and intent.action in {"reported", "status"})):
             if payment_status == "verified":
                 reply = "El abono está verificado. El equipo se encarga de registrar el pedido."
@@ -1085,8 +1106,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                 reply = "El abono está pendiente de verificación. ¿Me compartes el comprobante por aquí?"
             return BotTurn(reply, [], follow_up_message="")
 
-        if (can_handle_payment and not trigger_handoff and not has_payment_review and catalog_reply and intent
-                and intent.action in {"amount", "quote"}):
+        if (can_handle_payment and not trigger_handoff and not has_payment_review and catalog_reply
+                and ((intent and intent.action in {"amount", "quote"}) or (proposed_memo_price and not quote_intent))):
             if catalog_order:
                 remember_verified_checkout(catalog_order, catalog_reply)
                 question = "¿Confirmamos este pedido?" if "?" not in catalog_reply else ""
@@ -1203,7 +1224,15 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
                     response_text = safe_quote_clarification(ai_data.get("checkout_clarification"), clarification, history)
                     ai_data["follow_up_message"] = ""
 
-        if ((velvet or memos) and can_handle_payment and not has_payment_review
+        if memos and memo_contains_price(response_text):
+            operational_event("UNVERIFIED_PRICE_SUPPRESSED", phone=phone, stage="CHECKOUT",
+                              reason="model_price_requires_tariff", result="verified_quote" if catalog_reply else "clarification")
+            if trigger_handoff:
+                response_text = "El equipo revisará tu consulta y te confirmará la información."
+            else:
+                response_text = catalog_reply or "Para darte el precio vigente, ¿qué producto, presentación y cantidad necesitas?"
+            ai_data["follow_up_message"] = ""
+        elif ((velvet or memos) and can_handle_payment and not has_payment_review
                 and requests_verified_payment(response_text, text)):
             response_text = catalog_reply or "Necesito confirmar el desglose antes de darte el importe para pagar."
             ai_data["follow_up_message"] = ""
@@ -1306,6 +1335,8 @@ def process_message_logic(phone: str, text: str, is_image: bool = False, log_inb
             print(f"[IA HANDOFF TRIGGERED] Razón: {reason}")
             pause_bot_for_handoff(phone, reason)
         follow_up_message = str(ai_data.get("follow_up_message") or "").strip() if "follow_up_message" in ai_data else None
+        if memos and memo_contains_price(follow_up_message):
+            follow_up_message = ""
         if (not handoffs_enabled and follow_up_message
                 and _bot_only_customer_response(follow_up_message) != follow_up_message):
             follow_up_message = ""

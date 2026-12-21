@@ -29,6 +29,7 @@ from human_control_api import create_router as create_control_router
 from crm_media import MediaService, media_enabled
 from crm_source_api import SupabaseSourceReader, create_source_router
 from bot import FILE_CATALOG, process_message_logic, transcribe_audio_message
+from memos_pricing import memo_contains_price, memo_static_catalog
 from conversation_summary import build_handoff_summary, format_handoff_history
 from config import config
 from database import (
@@ -379,6 +380,9 @@ def send_scheduled_follow_up(phone_number: str, token: str, message: str,
             operational_event(name, phone=phone_number, stage=stage, reason=reason, attempt=attempt,
                               scheduled_at=scheduled_at, result=result)
             return {"status": reason}
+
+        if config.BUSINESS_ID == "memos" and memo_contains_price(message):
+            return event("unverified_price_in_follow_up")
 
         if uses_crm(config):
             if crm_control_version is None:
@@ -854,6 +858,10 @@ def upload_public_url_to_meta_media(file_url: str, filename: str, fallback_mime_
 def send_presaved_file(to_number: str, file_id: str, *, raise_on_failure: bool = False):
     """Send one allow-listed file selected by Gemini from the configured catalog."""
     update_trace(provider_message_id="")
+    if config.BUSINESS_ID == "memos" and memo_static_catalog(file_id):
+        if raise_on_failure:
+            raise FileDeliveryError(f"retired_price_catalog={file_id}")
+        return False
     item = FILE_CATALOG.get(file_id)
     if not item:
         print(f"[FILE CATALOG] Ignoring unknown file id requested by AI: {file_id}")
@@ -1496,6 +1504,9 @@ def catalog_delivery_recoveries(client_name: str = Query(min_length=1), limit: i
 
 def recover_catalog_delivery(phone_number: str, catalog_id: str):
     """RQ job: retry one still-eligible delivery or create a safe manual handoff."""
+    if config.BUSINESS_ID == "memos" and memo_static_catalog(catalog_id):
+        return {"status": "retired_price_catalog", "catalog_id": catalog_id}
+
     from bot import refresh_managed_catalogs
 
     with phone_lock(phone_number):
