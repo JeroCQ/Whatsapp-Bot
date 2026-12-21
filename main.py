@@ -151,8 +151,6 @@ class CatalogDeliveryFailure:
         return self.detail
 
 
-app.mount("/public", StaticFiles(directory="public"), name="public")
-
 DEPLOYMENT_COMMIT_SHA = os.getenv("RAILWAY_GIT_COMMIT_SHA") or os.getenv("GIT_COMMIT_SHA") or "unknown"
 print(f"[BOOT] WhatsApp bot code loaded. Commit: {DEPLOYMENT_COMMIT_SHA}. Scalable queue build: 2026-07-24.2")
 OUTAGE_RECOVERY_STATUS = {"status": "disabled"}
@@ -203,6 +201,9 @@ def public_retail_tariff():
         "items": [{"category": category, "product": product, "amount": amount}
                   for category, product, amount in rows],
     }, headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
+
+
+app.mount("/public", StaticFiles(directory="public"), name="public")
 
 
 @app.on_event("startup")
