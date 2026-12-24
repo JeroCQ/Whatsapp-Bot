@@ -277,6 +277,9 @@ class CommandCoordinator:
         result: dict[str, Any]
         business = self.gateway.business.id
         principal.authorize(business)
+        take_over = operation == "take" and payload.get("take_over") is True
+        if take_over and not principal.is_admin:
+            raise BotGatewayError("admin_takeover_required", 403)
         with self.sessions() as session:
             crm = session.get(CRMConversation, (business, phone))
             known = session.get(BotCommand, (business, str(payload["command_id"])))
@@ -373,7 +376,12 @@ class CommandCoordinator:
             or (control["phase"] in {"waiting", "ai"} and not control.get("owner"))
         ):
             error_code = "confirmed_human_control_required"
-        elif operation == "take" and control.get("owner") and not principal.owns(control.get("owner")):
+        elif take_over and not (
+            control["phase"] == "human" and control["confirmed"] and control["is_paused"]
+            and control.get("owner") and not principal.owns(control["owner"])
+        ):
+            error_code = "admin_takeover_requires_another_confirmed_owner"
+        elif operation == "take" and not take_over and control.get("owner") and not principal.owns(control["owner"]):
             error_code = "conversation_owned_by_another_actor"
         elif operation == "transfer" and not (
             control["is_paused"] and ((control["phase"] == "human" and control["confirmed"] and principal.owns(control.get("owner")))
@@ -405,9 +413,21 @@ class CommandCoordinator:
             row.status, row.updated_at = "forwarding", now()
             self._audit(session, row, "bot.command_forwarded", "forwarding")
         try:
-            if principal.owns(control.get("owner")):
-                body["actor"] = control["owner"]
-            result = self.gateway.execute(operation, phone, {k: v for k, v in body.items() if k != "target_queue"})
+            if take_over:
+                # The transfer store compares the current owner and version atomically,
+                # blocks in-flight sends and leaves the AI paused. The CRM ledger records Admin.
+                transfer = {
+                    "command_id": command_id,
+                    "expected_version": body["expected_version"],
+                    "actor": control["owner"],
+                    "target_actor": principal.profile,
+                    "reason": body["reason"],
+                }
+                result = self.gateway.execute("transfer", phone, transfer)
+            else:
+                if principal.owns(control.get("owner")):
+                    body["actor"] = control["owner"]
+                result = self.gateway.execute(operation, phone, {k: v for k, v in body.items() if k != "target_queue"})
         except BotGatewayError as error:
             status = "unknown" if error.ambiguous else "rejected"
             result = {
