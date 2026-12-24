@@ -87,6 +87,7 @@ from crm_service.schemas import (
     SyncInput,
     TaskInput,
     TaskUpdate,
+    TakeInput,
     TransferInput,
 )
 from crm_service.security import Actor, authenticate, decode_cursor, encode_cursor
@@ -413,9 +414,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/v1/conversations/{business_id}/{phone_number}/take")
     def take_human_control(
-        business_id: str, phone_number: str, body: ControlInput, principal: Auth
+        business_id: str, phone_number: str, body: TakeInput, principal: Auth
     ) -> JSONResponse:
-        return execute_bot_command(business_id, phone_number, "take", body.model_dump(), principal)
+        payload = body.model_dump(exclude={"take_over"} if not body.take_over else None)
+        return execute_bot_command(business_id, phone_number, "take", payload, principal)
 
     @app.post("/v1/conversations/{business_id}/{phone_number}/transfer")
     def transfer_attention(business_id: str, phone_number: str, body: TransferInput, principal: Auth) -> JSONResponse:

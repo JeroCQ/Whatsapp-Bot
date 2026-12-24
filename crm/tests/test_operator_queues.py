@@ -330,3 +330,43 @@ def test_transfer_coordinates_queue_authority_recovery_and_notification_recipien
     with sessions() as session:
         assert session.scalar(select(SourceMessage).where(SourceMessage.business_id == "memos")).content == before
         assert session.scalar(select(PushDelivery).join(PushSubscription).where(PushSubscription.profile == RETAIL)).status == "disabled"
+
+
+@pytest.mark.parametrize("lost_ack", [False, True])
+def test_admin_can_explicitly_assume_owned_chat_without_changing_its_queue(queue_client, sessions, bot_sql, lost_ack):
+    client, settings, _, _, calls = queue_client
+    call, _, _, _ = bot_sql
+    assigned = call("transfer", "synthetic-existing-transfer", RETAIL, 7, {"target_actor": WHOLESALE})
+    version = assigned["control"]["version"]
+    with sessions.begin() as session:
+        memo = session.get(CRMConversation, ("memos", PHONE))
+        memo.classification = {**memo.classification, "attention_queue": "wholesale"}
+        memo.assigned_to = WHOLESALE
+
+    path = f"/v1/conversations/memos/{PHONE}/take"
+    admin = headers(settings, "operator", role="admin")
+    take = {"command_id": "synthetic-admin-take", "expected_version": version, "take_over": True}
+    unauthorized = client.post(path, json=take, headers=headers(settings, WHOLESALE, queue="wholesale"))
+    assert unauthorized.status_code == 403
+    implicit = client.post(path, json={**take, "command_id": "implicit", "take_over": False}, headers=admin)
+    assert implicit.status_code == 409
+    stale = client.post(path, json={**take, "command_id": "stale", "expected_version": version - 1}, headers=admin)
+    assert stale.status_code == 409
+    assert not any(method == "POST" for method, _, _ in calls)
+
+    client.app.state.transfer_ack_lost = lost_ack
+    response = client.post(path, json=take, headers=admin)
+    assert response.status_code == (202 if lost_ack else 200)
+    command_path = f"/v1/conversations/memos/{PHONE}/commands/{take['command_id']}"
+    resolved = client.get(command_path, headers=admin) if lost_ack else response
+    assert resolved.status_code == 200
+    control = resolved.json()["control"]
+    assert resolved.json()["status"] == "confirmed"
+    assert control["owner"] == "operator" and control["is_paused"]
+    assert control["phase"] == "human" and control["version"] == version + 1
+    assert len([log for log in calls if log[0] == "POST"]) == 1
+    assert calls[-2 if lost_ack else -1][2].endswith("/transfer")
+    with sessions() as session:
+        memo = session.get(CRMConversation, ("memos", PHONE))
+        assert memo.classification["attention_queue"] == "wholesale"
+        assert memo.assigned_to == "operator"
